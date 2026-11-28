@@ -137,23 +137,14 @@ object NativeShare {
                 } else {
                     Logx.add("refresh: 无缓存帧")
                 }
-                try {
-                    val src = source
-                    if (src != null && capW > 0 && capH > 0) {
-                        src.adaptOutputFormat((capW * 0.95).toInt().coerceAtLeast(2), (capH * 0.95).toInt().coerceAtLeast(2), CAP_FPS)
-                        main.postDelayed({
-                            try { src.adaptOutputFormat(capW, capH, CAP_FPS) } catch (_: Throwable) {}
-                        }, 400)
-                    }
-                } catch (_: Throwable) {}
             } catch (e: Throwable) {
                 Logx.add("refresh: " + e.message)
             }
             main.postDelayed({
                 readKeyFramesEncoded { kfAfter ->
-                    Logx.add("refresh: 方式=b+i420 kf前=$kfBefore kf后=$kfAfter")
+                    Logx.add("refresh: 方式=i420无缩放 kf前=$kfBefore kf后=$kfAfter")
                 }
-            }, 800)
+            }, 1500)
         }
         return "ok"
     }
