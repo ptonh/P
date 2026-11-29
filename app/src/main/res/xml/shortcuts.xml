@@ -7,6 +7,6 @@
         <intent
             android:action="com.phoneshare.app.SETTINGS"
             android:targetPackage="com.phoneshare.app"
-            android:targetClass="com.phoneshare.app.ChatActivity" />
+            android:targetClass="com.phoneshare.app.SettingsShortcutActivity" />
     </shortcut>
 </shortcuts>

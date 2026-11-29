@@ -167,8 +167,6 @@ public class ChatActivity extends Activity {
     private NativeLan nativeLan;
     private NativeRelay nativeRelay;
     private AlertDialog settingsDialog;
-    private boolean chatLoaded = false;
-    private boolean settingsSaved = false;
     private android.widget.Button btnControlPerm;
     private android.widget.Button btnOverlayPerm;
     private String pendingPerm;
@@ -246,7 +244,7 @@ public class ChatActivity extends Activity {
         try {
             Logx.INSTANCE.add("启动：onCreate fromSettings=" + fromSettings);
         } catch (Throwable ignored) {}
-        if (chatUrl.length() > 0 && !fromSettings) {
+        if (chatUrl.length() > 0) {
             loadChat();
         }
         if (chatUrl.length() == 0 || fromSettings) {
@@ -585,7 +583,6 @@ public class ChatActivity extends Activity {
 
     private void loadChat() {
         if (chatUrl.length() > 0) {
-            chatLoaded = true;
             webView.loadUrl(chatUrl);
         }
     }
@@ -809,16 +806,6 @@ public class ChatActivity extends Activity {
                 .create();
         settingsDialog = d;
 
-        settingsSaved = false;
-        d.setOnDismissListener(new DialogInterface.OnDismissListener() {
-            @Override
-            public void onDismiss(DialogInterface di) {
-                if (!settingsSaved && !chatLoaded && chatUrl.length() > 0) {
-                    loadChat();
-                }
-            }
-        });
-
         d.setOnShowListener(new DialogInterface.OnShowListener() {
             @Override
             public void onShow(DialogInterface di) {
@@ -847,18 +834,13 @@ public class ChatActivity extends Activity {
                         boolean addrChanged = !chatUrl.equals(oldChat) || !videoUrl.equals(oldVideo);
                         boolean bgChanged = cbBg.isChecked() != oldBg;
                         if (bgChanged) applyBg();
-                        boolean neverLoaded = !chatLoaded && chatUrl.length() > 0;
-                        settingsSaved = true;
                         d.dismiss();
                         boolean busy = inCall
                                 || NativeShare.INSTANCE.isCapturing()
                                 || (nativeLan != null && nativeLan.isBusy())
                                 || (nativeRelay != null && nativeRelay.isBusy());
                         boolean willReload = false;
-                        if (neverLoaded) {
-                            willReload = true;
-                            loadChat();
-                        } else if (!addrChanged) {
+                        if (!addrChanged) {
                             toast("已保存");
                         } else if (!busy) {
                             willReload = true;
