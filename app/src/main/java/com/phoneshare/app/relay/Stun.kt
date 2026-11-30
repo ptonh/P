@@ -14,6 +14,8 @@ import javax.crypto.spec.SecretKeySpec
 object Stun {
     const val MAGIC_COOKIE = 0x2112A442
 
+    const val BINDING_REQUEST = 0x0001
+    const val BINDING_SUCCESS = 0x0101
     const val ALLOCATE_REQUEST = 0x0003
     const val ALLOCATE_SUCCESS = 0x0103
     const val ALLOCATE_ERROR = 0x0113

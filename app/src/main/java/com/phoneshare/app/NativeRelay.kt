@@ -9,7 +9,10 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import com.phoneshare.app.relay.DirectEvents
+import com.phoneshare.app.relay.DirectSession
 import com.phoneshare.app.relay.IceServer
+import com.phoneshare.app.relay.NativeSession
 import com.phoneshare.app.relay.RelayEvents
 import com.phoneshare.app.relay.RelaySession
 import com.phoneshare.app.relay.RudpSink
@@ -33,7 +36,7 @@ class NativeRelay(
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var mainHost: String = ""
     @Volatile private var currentReq: String = ""
-    @Volatile private var session: RelaySession? = null
+    @Volatile private var session: NativeSession? = null
     @Volatile private var pendingRate: Int = 2048
     @Volatile private var lastVer: Int = -1
     @Volatile private var lastOriginDenyHost: String? = null
@@ -99,7 +102,7 @@ class NativeRelay(
         session = null
     }
 
-    private fun registerNet(sess: RelaySession) {
+    private fun registerNet(sess: NativeSession) {
         if (Build.VERSION.SDK_INT < 24) return
         try {
             val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -159,10 +162,10 @@ class NativeRelay(
     @JavascriptInterface
     fun version(): Int {
         val ok = originOk()
-        val v = if (ok) 1 else 0
+        val v = if (ok) 2 else 0
         if (v != lastVer) {
             lastVer = v
-            Logx.add("NativeRelay.version origin=$ok")
+            Logx.add("NativeRelay.version origin=$ok v=$v")
         }
         return v
     }
@@ -256,6 +259,109 @@ class NativeRelay(
         } catch (_: Exception) {
             """{"ok":false,"err":"bad_arg"}"""
         }
+    }
+
+    // ------------------------------------------------------------ 直连高速（与中继高速共用同一个会话槽）
+    @JavascriptInterface
+    fun dirOpen(req: String, stunJson: String, role: String): String {
+        if (!originOk()) return """{"ok":false,"err":"origin"}"""
+        if (session?.isBusy() == true) return """{"ok":false,"err":"busy"}"""
+        currentReq = req
+        val r = if (role == "r") "r" else "s"
+        return try {
+            holdOnce()
+            val ice = parseIce(stunJson)
+            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            boundNetwork = if (Build.VERSION.SDK_INT >= 23) cm.activeNetwork else null
+            val holder = arrayOf<NativeSession?>(null)
+            val sess = DirectSession(
+                role = r,
+                ev = object : DirectEvents {
+                    private fun stillCurrent(): Boolean =
+                        req == currentReq && session === holder[0]
+
+                    override fun onReady(addr: String, keyB64: String, via: String) {}   // 直连不用（用 onDirReady）
+                    override fun onDirReady(addrs: List<String>, keyB64: String, natType: String) {
+                        val arr = JSONArray()
+                        for (a in addrs) arr.put(a)
+                        emitLan(JSONObject().put("e", "dirReady").put("req", req).put("addrs", arr).put("key", keyB64).put("nat", natType))
+                    }
+                    override fun onOpen(rttMs: Int) {
+                        emitLan(JSONObject().put("e", "relayOpen").put("req", req).put("rtt", rttMs))
+                    }
+                    override fun onFail(reason: String) {
+                        Logx.add("NativeRelay(直连) onFail reason=" + reason)
+                        emitLan(JSONObject().put("e", "relayFail").put("req", req).put("reason", reason))
+                        if (stillCurrent()) cleanupSession()
+                    }
+                    override fun onClosed(why: String) {
+                        Logx.add("NativeRelay(直连) onClosed why=" + why)
+                        emitLan(JSONObject().put("e", "relayClosed").put("req", req).put("why", why))
+                        if (stillCurrent()) cleanupSession()
+                    }
+                    override fun onMsg(text: String) {
+                        emitLan(JSONObject().put("e", "relayMsg").put("req", req).put("text", text))
+                    }
+                    override fun onProg(fid: String, sending: Boolean, done: Long, total: Long, rateBps: Long, lossPct: Int, rttMs: Int) {
+                        emitLan(
+                            JSONObject().put("e", "relayProg").put("req", req).put("fid", fid)
+                                .put("done", done).put("total", total).put("rate", rateBps)
+                                .put("loss", lossPct).put("rtt", rttMs)
+                        )
+                    }
+                    override fun onDone(fid: String, sending: Boolean, ok: Boolean, msg: String) {
+                        emitLan(JSONObject().put("e", "relayDone").put("req", req).put("fid", fid).put("ok", ok).put("msg", msg))
+                    }
+                    override fun onStat(sent: Long, recv: Long) {}
+                },
+                socketFactory = {
+                    val s = DatagramSocket()
+                    try {
+                        if (Build.VERSION.SDK_INT >= 23) {
+                            val net = boundNetwork ?: cm.activeNetwork
+                            if (net != null) net.bindSocket(s)
+                        }
+                    } catch (_: Exception) {}
+                    s
+                },
+                log = { Logx.add("直连: " + it) }
+            )
+            holder[0] = sess
+            session = sess
+            registerNet(sess)
+            sess.setRate(pendingRate)
+            sess.open(ice)
+            """{"ok":true}"""
+        } catch (e: Exception) {
+            cleanupSession()
+            """{"ok":false,"err":"io"}"""
+        }
+    }
+
+    @JavascriptInterface
+    fun dirConnect(req: String, json: String): String {
+        if (!originOk()) return """{"ok":false,"err":"origin"}"""
+        if (req != currentReq) return """{"ok":false,"err":"stale"}"""
+        val sess = session as? DirectSession ?: return """{"ok":false,"err":"idle"}"""
+        return try {
+            val o = JSONObject(json)
+            val arr = o.optJSONArray("addrs") ?: return """{"ok":false,"err":"bad_arg"}"""
+            val addrs = ArrayList<String>()
+            for (i in 0 until arr.length()) addrs.add(arr.optString(i, ""))
+            sess.connect(addrs, o.optString("key", ""))
+            """{"ok":true}"""
+        } catch (_: Exception) {
+            """{"ok":false,"err":"bad_arg"}"""
+        }
+    }
+
+    @JavascriptInterface
+    fun dirGo(req: String): String {
+        if (!originOk()) return """{"ok":false,"err":"origin"}"""
+        if (req != currentReq) return """{"ok":false,"err":"stale"}"""
+        val sess = session as? DirectSession ?: return """{"ok":false,"err":"idle"}"""
+        sess.go()
+        return """{"ok":true}"""
     }
 
     @JavascriptInterface

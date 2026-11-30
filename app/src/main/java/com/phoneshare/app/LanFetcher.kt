@@ -178,7 +178,7 @@ class LanFetcher(private val ctx: Context) {
                     }
                     if (code == 403) {
                         conn.disconnect()
-                        emitErr(req, id, "bad_token", "token 无效", true)
+                        emitErr(req, id, "bad_token", "被对方拒绝（403），请重试；仍不行请对方重新选文件", true)
                         failCleanup(uri, tmpFile)
                         return false
                     }

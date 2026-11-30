@@ -152,9 +152,13 @@ class LanServer(private val ctx: Context) {
             var remote = socket.inetAddress?.hostAddress ?: ""
             if (remote.startsWith("::ffff:")) remote = remote.substring(7)
             val peer = peerIp
-            if (peer != null && peer.isNotEmpty() && remote != peer) {
+            if (!LanFetcher.isPrivateIp(remote)) {
+                Logx.add("LanServer 拒绝非私网来访")
                 reply(socket, 403, "Forbidden", 0)
                 return
+            }
+            if (peer != null && peer.isNotEmpty() && remote != peer) {
+                Logx.add("LanServer 来访 IP 与对方自报不同（已放行）: " + maskIp(remote) + " vs " + maskIp(peer))
             }
 
             val input = BufferedInputStream(socket.getInputStream(), 8192)
@@ -190,6 +194,7 @@ class LanServer(private val ctx: Context) {
             val params = parseQuery(query)
             val t = params["t"] ?: ""
             if (t != token || token.isEmpty()) {
+                Logx.add("LanServer token 不符或服务已停")
                 reply(socket, 403, "Forbidden", 0)
                 return
             }
@@ -433,6 +438,11 @@ class LanServer(private val ctx: Context) {
             else if (part.isNotEmpty()) m[part] = ""
         }
         return m
+    }
+
+    private fun maskIp(ip: String): String {
+        val p = ip.split(".")
+        return if (p.size == 4) "${p[0]}.${p[1]}.*.*" else "*"
     }
 
     private fun randomToken(): String {

@@ -44,7 +44,7 @@ class RelaySession(
     private val socketFactory: () -> DatagramSocket = { DatagramSocket() },
     private val log: (String) -> Unit = {},
     private val dns: (String) -> List<String> = { TurnClient.resolveAllV4(it) }   // 域名 → IPv4 列表；失败抛异常（测试可注入）
-) {
+) : NativeSession {
     private val lock = Any()
     private var turn: TurnClient? = null
     private var sched: RealSched? = null
@@ -58,7 +58,7 @@ class RelaySession(
 
     init { require(role == "s" || role == "r") { "role 必须是 s 或 r" } }
 
-    fun isBusy(): Boolean = busy.get()
+    override fun isBusy(): Boolean = busy.get()
 
     companion object {
         fun xidOf(fid: String): Int { val h = fid.hashCode(); return if (h == 0) 1 else h }
@@ -224,25 +224,25 @@ class RelaySession(
     }
 
     // ------------------------------------------------------------ 数据
-    fun sendMsg(text: String): Boolean = chan?.sendMessage(text) ?: false
-    fun sendFile(fid: String, size: Long, src: RudpSource): Boolean {
+    override fun sendMsg(text: String): Boolean = chan?.sendMessage(text) ?: false
+    override fun sendFile(fid: String, size: Long, src: RudpSource): Boolean {
         val ch = chan ?: run { try { src.close() } catch (_: Exception) {}; return false }
         val x = xidOf(fid); fids[x] = fid
         ch.sendFile(x, size, src); return true
     }
-    fun recvFile(fid: String, size: Long, sink: RudpSink): Boolean {
+    override fun recvFile(fid: String, size: Long, sink: RudpSink): Boolean {
         val ch = chan ?: run { try { sink.abort() } catch (_: Exception) {}; return false }
         val x = xidOf(fid); fids[x] = fid
         ch.recvFile(x, size, sink); return true
     }
-    fun cancel(fid: String) { chan?.cancel(xidOf(fid)) }
-    fun setRate(kbps: Int) { rateKbps = kbps.coerceIn(64, 20480); chan?.setRateKbps(rateKbps) }
+    override fun cancel(fid: String) { chan?.cancel(xidOf(fid)) }
+    override fun setRate(kbps: Int) { rateKbps = kbps.coerceIn(64, 20480); chan?.setRateKbps(rateKbps) }
 
     /** 手机网络切换：Allocation 的 5 元组已变，判定断开。 */
-    fun onNetworkChanged() { terminate("网络已切换", true) }
+    override fun onNetworkChanged() { terminate("网络已切换", true) }
 
     /** 本地关闭：通知对方、释放 Allocation（后台线程，不阻塞调用者）。 */
-    fun close() { terminate("本地关闭", true, silent = true) }
+    override fun close() { terminate("本地关闭", true, silent = true) }
 
     // ------------------------------------------------------------ 内部
     private fun fidOf(x: Int) = fids[x] ?: x.toString()
