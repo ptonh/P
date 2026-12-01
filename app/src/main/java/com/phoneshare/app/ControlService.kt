@@ -308,14 +308,14 @@ class ControlService : AccessibilityService() {
                 fallback
             }
         }
-        val box = arrayOf(fallback)
+        val box = java.util.concurrent.atomic.AtomicReference(fallback)
         val latch = CountDownLatch(1)
         Handler(Looper.getMainLooper()).post {
-            try { box[0] = block() } catch (e: Throwable) {
+            try { box.set(block()) } catch (e: Throwable) {
                 TrialLog.line(this, "无障碍调用异常 " + e.javaClass.simpleName)
             } finally { latch.countDown() }
         }
         latch.await(8, TimeUnit.SECONDS)
-        return box[0]
+        return box.get()
     }
 }
