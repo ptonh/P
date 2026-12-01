@@ -183,6 +183,7 @@ public class ChatActivity extends Activity {
     private final java.util.Set<String> runtimeHosts = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
 
     
+    private volatile boolean appBackOn = false;
     private volatile boolean inCall = false;
     private volatile boolean resumed = false;
     /** 软件是否在前台可见（后台查询服务据此决定要不要查） */
@@ -342,11 +343,32 @@ public class ChatActivity extends Activity {
             chrome.onHideCustomView();
             return;
         }
-        if (webView.canGoBack()) {
-            webView.goBack();
-        } else {
-            super.onBackPressed();
+        if (!appBackOn) {
+            legacyBack();
+            return;
         }
+        final boolean[] done = {false};
+        final Runnable fallback = () -> {
+            if (!done[0]) {
+                done[0] = true;
+                legacyBack();
+            }
+        };
+        webView.evaluateJavascript(
+                "(function(){try{return window.__appBack?window.__appBack():null}catch(e){return null}})()",
+                value -> {
+                    if (done[0]) return;
+                    done[0] = true;
+                    // false / null / 报错：页面没有可关的层
+                    if (!"true".equals(value)) legacyBack();
+                });
+        webView.postDelayed(fallback, 800);
+    }
+
+    private void legacyBack() {
+        if (isFinishing()) return;
+        if (webView.canGoBack()) webView.goBack();
+        else super.onBackPressed();
     }
 
     @Override
@@ -506,6 +528,7 @@ public class ChatActivity extends Activity {
         }
 
         webView.addJavascriptInterface(new HostBridge(), "HostBridge");
+        webView.addJavascriptInterface(new AppBackBridge(), "AppBack");
         shareBridge = new ShareBridge(this, webView, new ShareBridge.HostsProvider() {
             @Override
             public java.util.Set<String> allowedHosts() {
@@ -1323,6 +1346,16 @@ public class ChatActivity extends Activity {
                 + "f.readAsDataURL(b)}).catch(function(){HostBridge.fail(u)})})()";
         runJs(js);
     }
+    /** 页面调用 AppBack.v() 表示支持由 App 转发返回键 */
+    class AppBackBridge {
+        @JavascriptInterface
+        public int v() {
+            appBackOn = true;
+            return 1;
+        }
+    }
+
+
 
     public class HostBridge {
         @JavascriptInterface
