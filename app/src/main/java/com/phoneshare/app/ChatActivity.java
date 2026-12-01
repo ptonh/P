@@ -368,7 +368,7 @@ public class ChatActivity extends Activity {
     private void legacyBack() {
         if (isFinishing()) return;
         if (webView.canGoBack()) webView.goBack();
-        else super.onBackPressed();
+        else moveTaskToBack(true);
     }
 
     @Override

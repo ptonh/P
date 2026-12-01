@@ -11,6 +11,9 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
 import android.text.InputType
 import android.view.Gravity
 import android.view.ViewGroup
@@ -76,6 +79,18 @@ class MainActivity : Activity() {
         val title = TextView(this)
         title.text = "手机共享屏幕"
         title.textSize = 20f
+        val hold = Handler(Looper.getMainLooper())
+        val openTrial = Runnable {
+            startActivity(Intent(this, TrialActivity::class.java))
+        }
+        title.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> hold.postDelayed(openTrial, 1000)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> hold.removeCallbacks(openTrial)
+            }
+            false
+        }
+        title.isClickable = true
         root.addView(title)
 
         val hint = TextView(this)
