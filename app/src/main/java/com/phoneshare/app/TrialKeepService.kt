@@ -71,6 +71,13 @@ class TrialKeepService : Service() {
         val ctx = this
         TrialLog.line(ctx, "试验1开始 请现在按电源键锁屏")
         sleep(10_000)
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+        val locked0 = try { km.isKeyguardLocked } catch (_: Throwable) { false }
+        if (!locked0) {
+            TrialLog.line(ctx, "没有锁屏,试验无效")
+            TrialSecret.wipe()
+            return
+        }
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         @Suppress("DEPRECATION")
         val screen = pm.newWakeLock(
@@ -79,7 +86,7 @@ class TrialKeepService : Service() {
         )
         screen.setReferenceCounted(false)
         try {
-            screen.acquire(10_000L)
+            screen.acquire(15_000L)
         } catch (e: Throwable) {
             TrialLog.line(ctx, "亮屏锁获取失败 " + e.javaClass.simpleName)
         }
@@ -90,61 +97,39 @@ class TrialKeepService : Service() {
         if (svc == null) {
             TrialLog.line(ctx, "无障碍未开启，试验1停止")
             releaseScreen(screen)
+            TrialSecret.wipe()
             return
         }
         val swiped = try { svc.swipeUp() } catch (_: Throwable) { false }
         TrialLog.line(ctx, "上滑派发=$swiped")
-        sleep(1_000)
-        svc.dumpWindows("锁屏-上滑后")
+        val stable = try { svc.waitPinPadStable(6_000L) } catch (_: Throwable) { false }
+        if (!stable) {
+            TrialLog.line(ctx, "键盘没稳定")
+            releaseScreen(screen)
+            TrialSecret.wipe()
+            return
+        }
+        TrialLog.line(ctx, "键盘已稳定")
         val pin = TrialSecret.pin
         if (pin == null || pin.isEmpty()) {
             TrialLog.line(ctx, "内存里没有PIN，停止")
             releaseScreen(screen)
             return
         }
-        val known = HashMap<Int, Pair<Float, Float>>()
         for (ch in pin) {
             if (ch !in '0'..'9') continue
-            val d = ch - '0'
-            val snap = findDigit(TrialLog.snaps, ch)
-            if (snap != null) {
-                val x = (snap.left + snap.right) / 2f
-                val y = (snap.top + snap.bottom) / 2f
-                known[d] = x to y
-                val ok = svc.tapAt(x, y)
-                TrialLog.line(ctx, "数字键节点已点 派发=$ok")
-                if (!ok) {
-                    TrialLog.line(ctx, "节点点击未被接受，停止")
-                    releaseScreen(screen)
-                    TrialSecret.wipe()
-                    return
-                }
-            } else {
-                TrialLog.line(ctx, "找不到数字键，尝试按坐标")
-                val est = estimateDigit(known, d)
-                if (est == null) {
-                    TrialLog.line(ctx, "无法估算坐标，停止")
-                    releaseScreen(screen)
-                    TrialSecret.wipe()
-                    return
-                }
-                val ok = svc.tapAt(est.first, est.second)
-                TrialLog.line(ctx, "坐标点击 派发=$ok x=${est.first.toInt()} y=${est.second.toInt()}")
-                if (!ok) {
-                    TrialLog.line(ctx, "坐标点击未被接受，停止")
-                    releaseScreen(screen)
-                    TrialSecret.wipe()
-                    return
-                }
-                known[d] = est
+            val ok = try { svc.clickPinDigit(ch) } catch (_: Throwable) { false }
+            TrialLog.line(ctx, "数字键已点 派发=$ok")
+            if (!ok) {
+                TrialLog.line(ctx, "节点点击失败，停止")
+                releaseScreen(screen)
+                TrialSecret.wipe()
+                return
             }
             sleep(300)
         }
-        val confirm = svc.clickByText("确认", "确定", "OK", "Enter", "完成", "enter")
-        if (confirm) TrialLog.line(ctx, "确认键派发=true")
-        else TrialLog.line(ctx, "没有确认键，跳过")
+        TrialLog.line(ctx, "没有确认键不算错误（可能自动提交）")
         sleep(2_000)
-        val km = getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
         val locked = try { km.isKeyguardLocked } catch (_: Throwable) { true }
         TrialLog.line(ctx, "解锁结果 isKeyguardLocked=$locked 成功=${!locked}")
         TrialSecret.wipe()
@@ -163,51 +148,6 @@ class TrialKeepService : Service() {
         } catch (e: Throwable) {
             TrialLog.line(this, "拉起透明页失败 " + e.javaClass.simpleName)
         }
-    }
-
-    private fun findDigit(snaps: List<TrialSnap>, ch: Char): TrialSnap? {
-        val s = ch.toString()
-        return snaps.firstOrNull {
-            it.text.trim() == s || it.desc.trim() == s
-        }
-    }
-
-    private fun colOf(d: Int): Int = if (d == 0) 1 else (d - 1) % 3
-
-    private fun rowOf(d: Int): Int = if (d == 0) 3 else (d - 1) / 3
-
-    private fun estimateDigit(known: Map<Int, Pair<Float, Float>>, digit: Int): Pair<Float, Float>? {
-        if (known.isEmpty()) return null
-        val keys = known.entries.toList()
-        var stepX = 0f
-        var stepY = 0f
-        var nx = 0
-        var ny = 0
-        for (i in keys.indices) {
-            for (j in i + 1 until keys.size) {
-                val d1 = keys[i].key
-                val d2 = keys[j].key
-                val p1 = keys[i].value
-                val p2 = keys[j].value
-                val dc = colOf(d2) - colOf(d1)
-                val dr = rowOf(d2) - rowOf(d1)
-                if (dc != 0 && dr == 0) {
-                    stepX += (p2.first - p1.first) / dc
-                    nx++
-                }
-                if (dr != 0 && dc == 0) {
-                    stepY += (p2.second - p1.second) / dr
-                    ny++
-                }
-            }
-        }
-        if (nx == 0 || ny == 0) return null
-        stepX /= nx
-        stepY /= ny
-        val base = keys[0]
-        val x = base.value.first + (colOf(digit) - colOf(base.key)) * stepX
-        val y = base.value.second + (rowOf(digit) - rowOf(base.key)) * stepY
-        return x to y
     }
 
     private fun sleep(ms: Long) {

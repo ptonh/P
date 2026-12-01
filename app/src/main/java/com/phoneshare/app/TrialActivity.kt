@@ -119,42 +119,106 @@ class TrialActivity : Activity() {
         TrialLog.line(this, "试验2a 发起录屏框。请不要自己点。")
         capResult = null
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val intent = if (Build.VERSION.SDK_INT >= 34) {
+            mpm.createScreenCaptureIntent(
+                android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+            )
+        } else {
+            mpm.createScreenCaptureIntent()
+        }
         @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAP)
+        startActivityForResult(intent, REQ_CAP)
+        // 轮询 dump（无变化不写日志），最多 6 秒后开始点；若已出现 dialog 可提前点
         var i = 0
         val dumps = 12
         val r = object : Runnable {
             override fun run() {
+                if (capResult != null) {
+                    TrialLog.line(this@TrialActivity, "弹框已消失，停止点击 resultCode=$capResult")
+                    refresh()
+                    return
+                }
                 val svc = ControlService.instance
-                if (svc == null) TrialLog.line(this@TrialActivity, "录屏框-$i 无障碍未开启")
-                else svc.dumpWindows("录屏框-$i")
+                if (svc == null) {
+                    TrialLog.line(this@TrialActivity, "录屏框-$i 无障碍未开启")
+                } else {
+                    svc.dumpWindows("录屏框-$i", writeIfUnchanged = true)
+                    val hasDialog = TrialLog.snaps.any {
+                        it.pkg == "com.android.systemui" && it.id.contains("screen_share_permission_dialog")
+                    }
+                    if (hasDialog) {
+                        TrialLog.line(this@TrialActivity, "步骤a 已出现 screen_share_permission_dialog")
+                        main.post { runCaptureClicks() }
+                        return
+                    }
+                }
                 i++
                 if (i < dumps) main.postDelayed(this, 500)
-                else main.postDelayed({ clickSeq(0) }, 500)
+                else main.post { runCaptureClicks() }
             }
         }
         main.post(r)
         refresh()
     }
 
-    private fun clickSeq(g: Int) {
-        val groups = arrayOf(
-            arrayOf("整个屏幕", "Entire screen"),
-            arrayOf("下一步", "继续", "Next", "Continue"),
-            arrayOf("立即开始", "开始", "Start now", "Start", "允许", "Allow", "分享屏幕", "Share screen")
-        )
-        if (g >= groups.size) {
-            TrialLog.line(this, "试验2a结束 最后resultCode=${capResult ?: "还没有"} ok=${capResult == RESULT_OK}")
+    /**
+     * API 34+ 只允许整个屏幕后：等弹框 → 若仍有 Spinner 只记日志不点 → button1 →
+     * 若仍出现「选择要分享」再点「手机共享」。
+     */
+    private fun runCaptureClicks() {
+        if (capResult != null) {
+            TrialLog.line(this, "弹框已消失，停止点击 resultCode=$capResult")
             refresh()
             return
         }
         val svc = ControlService.instance
-        val ok = svc?.clickByText(*groups[g]) ?: false
-        TrialLog.line(this, "点击组$g 派发=$ok")
-        main.postDelayed({
-            ControlService.instance?.dumpWindows("录屏框-点后$g")
-            main.postDelayed({ clickSeq(g + 1) }, 700)
-        }, 700)
+        if (svc == null) {
+            TrialLog.line(this, "无障碍未开启，试验2a停止")
+            refresh()
+            return
+        }
+        Thread({
+            if (capResult != null) {
+                TrialLog.line(this, "弹框已消失 resultCode=$capResult")
+                return@Thread
+            }
+            svc.dumpWindows("录屏-点击前", writeIfUnchanged = true)
+            val hasSpinner = TrialLog.snaps.any {
+                it.pkg == "com.android.systemui" && it.id.contains("screen_share_mode_spinner")
+            }
+            if (hasSpinner) {
+                TrialLog.line(this, "仍有模式下拉框")
+            }
+            // b. button1（不点 Spinner）
+            val b1 = svc.clickByIdSystemUi("button1")
+            TrialLog.line(this, "步骤b button1 找到并点=$b1")
+            sleep(600)
+            if (capResult != null) {
+                TrialLog.line(this, "弹框已消失 resultCode=$capResult")
+                return@Thread
+            }
+            svc.dumpWindows("录屏-button1后", writeIfUnchanged = true)
+            // c. 若仍出现选应用界面
+            val hasTitle = TrialLog.snaps.any {
+                it.pkg == "com.android.systemui" &&
+                    (it.id.contains("title") || it.id.endsWith(":id/title")) &&
+                    it.text.contains("选择要分享")
+            }
+            if (hasTitle) {
+                TrialLog.line(this, "仍出现选应用界面")
+                val app = svc.clickTextOrParentSystemUi("手机共享")
+                TrialLog.line(this, "步骤c 手机共享 找到并点=$app")
+                sleep(600)
+            } else {
+                TrialLog.line(this, "步骤c 无「选择要分享」界面，跳过")
+            }
+            TrialLog.line(this, "试验2a点击结束 最后resultCode=${capResult ?: "还没有"}")
+            runOnUiThread { refresh() }
+        }, "trial-cap").start()
+    }
+
+    private fun sleep(ms: Long) {
+        try { Thread.sleep(ms) } catch (_: InterruptedException) {}
     }
 
     @Deprecated("试验用")

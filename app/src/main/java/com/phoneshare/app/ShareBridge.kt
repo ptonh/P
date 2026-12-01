@@ -3,6 +3,7 @@ package com.phoneshare.app
 import android.app.Activity
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.webkit.JavascriptInterface
@@ -124,8 +125,15 @@ class ShareBridge(
                 try {
                     val a = actRef.get() ?: return@post
                     val mpm = a.getSystemService(Activity.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    // API 34+：只允许整个屏幕（与 MainActivity.launchCapture 一致）
+                    val intent = if (Build.VERSION.SDK_INT >= 34) {
+                        mpm.createScreenCaptureIntent(
+                            android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+                        )
+                    } else {
+                        mpm.createScreenCaptureIntent()
+                    }
                     @Suppress("DEPRECATION")
-                    val intent = mpm.createScreenCaptureIntent()
                     a.startActivityForResult(intent, REQ_PROJECTION)
                     Logx.add("ShareBridge: 已弹出录屏授权")
                 } catch (e: Throwable) {

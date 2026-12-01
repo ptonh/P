@@ -42,9 +42,12 @@ class TrialPollService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                // 先作废旧链，再开新链（避免 A 未停就开 B 出现双链）
+                gen++
+                cancelAlarm()
+                releasePartial()
                 mode = intent.getStringExtra("mode") ?: "A"
                 running = true
-                gen++
                 nextPlanned = 0L
                 lastActual = 0L
                 startFg()

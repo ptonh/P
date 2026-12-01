@@ -121,13 +121,50 @@ class ControlService : AccessibilityService() {
 
     // ------------------------------------------------------------------ 试验用（试完随 Trial* 一起删）
 
-    fun dumpWindows(tag: String) {
-        callOnMain(Unit) { dumpWindowsNow(tag) }
+    @Volatile private var lastDumpSig: String = ""
+
+    /** @param writeIfUnchanged false 时节点集合无变化也写日志；轮询 dump 传 true。 */
+    fun dumpWindows(tag: String, writeIfUnchanged: Boolean = true) {
+        callOnMain(Unit) { dumpWindowsNow(tag, writeIfUnchanged) }
     }
 
-    fun clickByText(vararg labels: String): Boolean = callOnMain(false) { clickByTextNow(*labels) }
+    /** 只在 systemui 里完全匹配 text 或 desc。 */
+    fun clickByTextExactSystemUi(vararg labels: String): Boolean =
+        callOnMain(false) { clickExactInPkg("com.android.systemui", *labels) }
 
-    /** 从屏幕底部中间向上滑，700ms。返回手势是否被系统接受。 */
+    /** systemui 里 id 后缀匹配（如 screen_share_mode_spinner、button1）。 */
+    fun clickByIdSystemUi(idContains: String): Boolean =
+        callOnMain(false) { clickIdInPkg("com.android.systemui", idContains) }
+
+    /** systemui 里 text 完全匹配，节点不可点则向上找可点父节点。 */
+    fun clickTextOrParentSystemUi(exactText: String): Boolean =
+        callOnMain(false) { clickTextOrParentInPkg("com.android.systemui", exactText) }
+
+    /** 锁屏数字：systemui、contentDescription 精确等于数字、可点击。优先 ACTION_CLICK。 */
+    fun clickPinDigit(digit: Char): Boolean = callOnMain(false) {
+        val s = digit.toString()
+        forEachRoot("com.android.systemui") { root ->
+            val hit = findPinDigit(root, s) ?: return@forEachRoot false
+            val ok = try {
+                if (hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) true
+                else {
+                    val r = Rect()
+                    hit.getBoundsInScreen(r)
+                    gestureStroke(r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), 60L)
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+            ok
+        }
+    }
+
+    /** systemui 里 text/desc 包含任一片段（仅录屏下拉项用）。 */
+    fun clickByTextContainsSystemUi(vararg partials: String): Boolean =
+        callOnMain(false) { clickContainsInPkg("com.android.systemui", *partials) }
+
+    /** 从屏幕底部中间向上滑，700ms。 */
     fun swipeUp(): Boolean = callOnMain(false) {
         try {
             val size = screenSize()
@@ -141,7 +178,6 @@ class ControlService : AccessibilityService() {
         }
     }
 
-    /** 像素坐标单击。 */
     fun tapAt(x: Float, y: Float): Boolean = callOnMain(false) {
         try {
             gestureStroke(x, y, x, y, 60L)
@@ -151,7 +187,40 @@ class ControlService : AccessibilityService() {
         }
     }
 
-    private fun dumpWindowsNow(tag: String) {
+    /** 等待 PIN 键盘稳定：keyguard_pin_view + key0..9 高度>=100 + 连续两次 bounds 相同。 */
+    fun waitPinPadStable(timeoutMs: Long = 6_000L): Boolean {
+        var prevKey: String? = null
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            dumpWindows("锁屏-等待键盘", writeIfUnchanged = false)
+            val key = pinKeySignature()
+            val ok = key != null && prevKey != null && key == prevKey
+            if (ok) return true
+            prevKey = key
+            try { Thread.sleep(300) } catch (_: InterruptedException) {}
+        }
+        return false
+    }
+
+    private fun pinKeySignature(): String? {
+        val snaps = TrialLog.snaps
+        val hasPinView = snaps.any {
+            it.pkg == "com.android.systemui" && it.id.contains("keyguard_pin_view")
+        }
+        if (!hasPinView) return null
+        val parts = ArrayList<String>()
+        for (d in 0..9) {
+            val s = snaps.firstOrNull {
+                it.pkg == "com.android.systemui" &&
+                    (it.desc == d.toString() || it.id.endsWith("key$d") || it.id.contains("key$d")) &&
+                    (it.bottom - it.top) >= 100
+            } ?: return null
+            parts.add("$d:${s.left},${s.top},${s.right},${s.bottom}")
+        }
+        return parts.joinToString("|")
+    }
+
+    private fun dumpWindowsNow(tag: String, writeIfUnchanged: Boolean) {
         val sb = StringBuilder()
         val snaps = ArrayList<TrialSnap>()
         var n = 0
@@ -176,10 +245,16 @@ class ControlService : AccessibilityService() {
                 sb.append("\n窗口 pkg=? type=").append(typ).append(" root=null（不可读）")
             } else {
                 val pkg = root.packageName?.toString() ?: "?"
+                if (pkg == "com.phoneshare.app") {
+                    sb.append("\n窗口 pkg=").append(pkg).append(" type=").append(typ).append(" （跳过）")
+                    try { root.recycle() } catch (_: Throwable) {}
+                    try { w.recycle() } catch (_: Throwable) {}
+                    continue
+                }
                 sb.append("\n窗口 pkg=").append(pkg).append(" type=").append(typ)
                 val box = intArrayOf(n)
                 val cut = booleanArrayOf(false)
-                walkNode(root, sb, snaps, box, cut)
+                walkNode(root, pkg, sb, snaps, box, cut)
                 n = box[0]
                 if (cut[0]) truncated = true
                 try { root.recycle() } catch (_: Throwable) {}
@@ -188,11 +263,18 @@ class ControlService : AccessibilityService() {
         }
         if (truncated) sb.append("\n已截断")
         TrialLog.snaps = snaps
-        TrialLog.line(this, sb.toString())
+        val sig = snaps.joinToString(";") {
+            "${it.pkg}|${it.id}|${it.text}|${it.desc}|${it.left},${it.top},${it.right},${it.bottom}|${it.clickable}"
+        }
+        if (!writeIfUnchanged || sig != lastDumpSig) {
+            lastDumpSig = sig
+            TrialLog.line(this, sb.toString())
+        }
     }
 
     private fun walkNode(
         node: AccessibilityNodeInfo,
+        pkg: String,
         sb: StringBuilder,
         snaps: MutableList<TrialSnap>,
         n: IntArray,
@@ -202,21 +284,28 @@ class ControlService : AccessibilityService() {
             cut[0] = true
             return
         }
-        n[0]++
         val r = Rect()
         try { node.getBoundsInScreen(r) } catch (_: Throwable) {}
-        val text = node.text?.toString()?.replace('\n', ' ') ?: ""
-        val desc = node.contentDescription?.toString()?.replace('\n', ' ') ?: ""
+        var text = node.text?.toString()?.replace('\n', ' ') ?: ""
+        var desc = node.contentDescription?.toString()?.replace('\n', ' ') ?: ""
+        if (text.length > 60) text = text.substring(0, 60)
+        if (desc.length > 60) desc = desc.substring(0, 60)
         val id = try { node.viewIdResourceName ?: "" } catch (_: Throwable) { "" }
         val cls = node.className?.toString() ?: ""
-        snaps.add(TrialSnap(text, desc, r.left, r.top, r.right, r.bottom, node.isClickable))
-        sb.append("\n节点 text=").append(text)
-            .append(" desc=").append(desc)
-            .append(" id=").append(id)
-            .append(" class=").append(cls)
-            .append(" clickable=").append(node.isClickable)
-            .append(" bounds=").append(r.left).append(",").append(r.top)
-            .append(",").append(r.right).append(",").append(r.bottom)
+        val skipSubtree = id.contains("status_bar") || cls.contains("StatusBar")
+        val emptyLayout = text.isEmpty() && desc.isEmpty() && id.isEmpty() && !node.isClickable
+        if (!skipSubtree && !emptyLayout) {
+            n[0]++
+            snaps.add(TrialSnap(pkg, text, desc, id, r.left, r.top, r.right, r.bottom, node.isClickable))
+            sb.append("\n节点 text=").append(text)
+                .append(" desc=").append(desc)
+                .append(" id=").append(id)
+                .append(" class=").append(cls)
+                .append(" clickable=").append(node.isClickable)
+                .append(" bounds=").append(r.left).append(",").append(r.top)
+                .append(",").append(r.right).append(",").append(r.bottom)
+        }
+        if (skipSubtree) return
         val count = node.childCount
         for (i in 0 until count) {
             if (n[0] >= 300) {
@@ -224,21 +313,22 @@ class ControlService : AccessibilityService() {
                 break
             }
             val c = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue
-            walkNode(c, sb, snaps, n, cut)
+            walkNode(c, pkg, sb, snaps, n, cut)
             try { c.recycle() } catch (_: Throwable) {}
         }
     }
 
-    private fun clickByTextNow(vararg labels: String): Boolean {
-        val labs = labels.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
-        if (labs.isEmpty()) return false
+    private fun forEachRoot(pkgFilter: String, block: (AccessibilityNodeInfo) -> Boolean): Boolean {
         val wins = try { windows } catch (_: Throwable) { return false } ?: return false
         var result = false
         for (w in wins) {
             if (!result) {
                 val root = try { w.root } catch (_: Throwable) { null }
                 if (root != null) {
-                    result = findAndClick(root, labs)
+                    val pkg = root.packageName?.toString() ?: ""
+                    if (pkg == pkgFilter) {
+                        result = try { block(root) } catch (_: Throwable) { false }
+                    }
                     try { root.recycle() } catch (_: Throwable) {}
                 }
             }
@@ -247,18 +337,120 @@ class ControlService : AccessibilityService() {
         return result
     }
 
-    private fun findAndClick(node: AccessibilityNodeInfo, labs: List<String>): Boolean {
-        val t = (node.text?.toString() ?: "").lowercase()
-        val d = (node.contentDescription?.toString() ?: "").lowercase()
-        if (labs.any { t.contains(it) || d.contains(it) }) return actClick(node)
+    private fun clickExactInPkg(pkgFilter: String, vararg labels: String): Boolean {
+        val labs = labels.map { it.trim() }.filter { it.isNotEmpty() }
+        if (labs.isEmpty()) return false
+        return forEachRoot(pkgFilter) { root ->
+            val hit = findExact(root, labs)
+            if (hit != null) {
+                val ok = actClick(hit)
+                if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+                ok
+            } else false
+        }
+    }
+
+    private fun clickIdInPkg(pkgFilter: String, idContains: String): Boolean {
+        if (idContains.isEmpty()) return false
+        return forEachRoot(pkgFilter) { root ->
+            val hit = findId(root, idContains)
+            if (hit != null) {
+                val ok = actClick(hit)
+                if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+                ok
+            } else false
+        }
+    }
+
+    private fun clickTextOrParentInPkg(pkgFilter: String, exactText: String): Boolean {
+        if (exactText.isEmpty()) return false
+        return forEachRoot(pkgFilter) { root ->
+            val hit = findExact(root, listOf(exactText))
+            if (hit != null) {
+                val ok = actClick(hit)
+                if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+                ok
+            } else false
+        }
+    }
+
+    private fun clickContainsInPkg(pkgFilter: String, vararg partials: String): Boolean {
+        val labs = partials.map { it.trim() }.filter { it.isNotEmpty() }
+        if (labs.isEmpty()) return false
+        return forEachRoot(pkgFilter) { root ->
+            val hit = findContains(root, labs)
+            if (hit != null) {
+                val ok = actClick(hit)
+                if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+                ok
+            } else false
+        }
+    }
+
+    private fun findContains(node: AccessibilityNodeInfo, labs: List<String>): AccessibilityNodeInfo? {
+        val t = node.text?.toString() ?: ""
+        val d = node.contentDescription?.toString() ?: ""
+        if (labs.any { t.contains(it) || d.contains(it) }) return node
         val count = node.childCount
         for (i in 0 until count) {
             val c = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue
-            val ok = try { findAndClick(c, labs) } catch (_: Throwable) { false }
+            val h = findContains(c, labs)
+            if (h != null) {
+                if (h !== c) try { c.recycle() } catch (_: Throwable) {}
+                return h
+            }
             try { c.recycle() } catch (_: Throwable) {}
-            if (ok) return true
         }
-        return false
+        return null
+    }
+
+    private fun findExact(node: AccessibilityNodeInfo, labs: List<String>): AccessibilityNodeInfo? {
+        val t = node.text?.toString()?.trim() ?: ""
+        val d = node.contentDescription?.toString()?.trim() ?: ""
+        if (labs.any { t == it || d == it }) return node
+        val count = node.childCount
+        for (i in 0 until count) {
+            val c = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue
+            val h = findExact(c, labs)
+            if (h != null) {
+                if (h !== c) try { c.recycle() } catch (_: Throwable) {}
+                return h
+            }
+            try { c.recycle() } catch (_: Throwable) {}
+        }
+        return null
+    }
+
+    private fun findId(node: AccessibilityNodeInfo, idContains: String): AccessibilityNodeInfo? {
+        val id = try { node.viewIdResourceName ?: "" } catch (_: Throwable) { "" }
+        if (id.contains(idContains)) return node
+        val count = node.childCount
+        for (i in 0 until count) {
+            val c = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue
+            val h = findId(c, idContains)
+            if (h != null) {
+                if (h !== c) try { c.recycle() } catch (_: Throwable) {}
+                return h
+            }
+            try { c.recycle() } catch (_: Throwable) {}
+        }
+        return null
+    }
+
+    private fun findPinDigit(node: AccessibilityNodeInfo, digit: String): AccessibilityNodeInfo? {
+        val d = node.contentDescription?.toString()?.trim() ?: ""
+        if (d == digit && node.isClickable) return node
+        val count = node.childCount
+        for (i in 0 until count) {
+            val c = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue
+            val h = findPinDigit(c, digit)
+            if (h != null) {
+                if (h !== c) try { c.recycle() } catch (_: Throwable) {}
+                return h
+            }
+            try { c.recycle() } catch (_: Throwable) {}
+        }
+        return null
     }
 
     private fun actClick(node: AccessibilityNodeInfo): Boolean {

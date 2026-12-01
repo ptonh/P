@@ -10,8 +10,10 @@ import java.util.Locale
 
 /** 试验节点快照。试完与本文件一起删除。 */
 data class TrialSnap(
+    val pkg: String,
     val text: String,
     val desc: String,
+    val id: String,
     val left: Int,
     val top: Int,
     val right: Int,
