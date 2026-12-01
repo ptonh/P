@@ -249,7 +249,7 @@ class NativeRelay(
     fun connect(req: String, peerJson: String): String {
         if (!originOk()) return """{"ok":false,"err":"origin"}"""
         if (req != currentReq) return """{"ok":false,"err":"stale"}"""
-        val sess = session ?: return """{"ok":false,"err":"idle"}"""
+        val sess = session as? RelaySession ?: return """{"ok":false,"err":"idle"}"""
         return try {
             val o = JSONObject(peerJson)
             val addr = o.optString("addr", "")
