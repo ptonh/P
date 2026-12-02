@@ -31,6 +31,10 @@ class ShareService : Service() {
         @Volatile
         var running = false
 
+        /** 独立共享当前房间名（空表示未共享或原生桥模式）。 */
+        @Volatile
+        var currentRoom: String = ""
+
         fun startForNative(ctx: Context, data: Intent) {
             val i = Intent(ctx, ShareService::class.java).setAction(ACTION_NATIVE)
             i.putExtra("data", data)
@@ -152,10 +156,12 @@ class ShareService : Service() {
             maxKbps = intent.getIntExtra("kbps", 2500)
         )
         running = true
+        currentRoom = cfg.room
         val s = RtcSession(applicationContext, cfg, data) { reason ->
             Logx.add("共享结束：" + reason)
             handler.post {
                 running = false
+                currentRoom = ""
                 session = null
                 try { wakeLock?.release() } catch (_: Throwable) {}
                 wakeLock = null
@@ -176,6 +182,7 @@ class ShareService : Service() {
         }
         session?.stop("服务被关闭")
         running = false
+        currentRoom = ""
         nativeMode = false
         try { wakeLock?.release() } catch (_: Throwable) {}
         super.onDestroy()

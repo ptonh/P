@@ -34,10 +34,12 @@ class MainActivity : Activity() {
     private lateinit var etUrl: EditText
     private lateinit var etAuth: EditText
     private lateinit var etRoom: EditText
+    private lateinit var etPin: EditText
     private lateinit var spQuality: Spinner
     private lateinit var tvLog: TextView
     private lateinit var scroll: ScrollView
     private lateinit var tvStatus: TextView
+    private var autoMode = false
     private val stateListener: (String) -> Unit = { _ -> runOnUiThread { updateStatus() } }
 
     // 清晰度：短边像素（0 = 原始）、码率上限 kbps
@@ -138,10 +140,36 @@ class MainActivity : Activity() {
         tip.textSize = 12f
         root.addView(tip)
 
+        val pinTip = TextView(this)
+        pinTip.text = "远程唤醒解锁 PIN（仅 6 位数字，Keystore 加密保存，不写日志）"
+        pinTip.textSize = 12f
+        root.addView(pinTip)
+        etPin = field("解锁 PIN（6 位）", true)
+        etPin.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        root.addView(etPin)
+        val pinRow = LinearLayout(this)
+        pinRow.orientation = LinearLayout.HORIZONTAL
+        pinRow.addView(button("保存 PIN") {
+            val p = etPin.text?.toString() ?: ""
+            if (PinStore.save(this, p)) {
+                etPin.setText("")
+                Toast.makeText(this, "PIN 已加密保存", Toast.LENGTH_SHORT).show()
+                Logx.add("PIN 已保存（不写内容）")
+            } else {
+                Toast.makeText(this, "请输入 6 位数字", Toast.LENGTH_SHORT).show()
+            }
+        })
+        pinRow.addView(button("清除 PIN") {
+            PinStore.clear(this)
+            etPin.setText("")
+            Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show()
+            Logx.add("PIN 已清除")
+        })
+        root.addView(pinRow)
+
         tvStatus = TextView(this)
         tvStatus.textSize = 13f
         root.addView(tvStatus)
-
 
         tvLog = TextView(this)
         tvLog.textSize = 12f
@@ -153,6 +181,84 @@ class MainActivity : Activity() {
         root.addView(scroll)
 
         setContentView(root)
+        handleWakeIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent != null) handleWakeIntent(intent)
+    }
+
+    /** 远程唤醒：extras wake_room + auto=true */
+    private fun handleWakeIntent(intent: Intent) {
+        val auto = intent.getBooleanExtra("auto", false)
+        val room = intent.getStringExtra("wake_room") ?: ""
+        // 立刻清掉，避免从最近任务重开或旋转时再次自动共享
+        if (auto || room.isNotEmpty()) {
+            intent.removeExtra("auto")
+            intent.removeExtra("wake_room")
+            setIntent(intent)
+        }
+        if (!auto || room.isEmpty()) return
+        autoMode = true
+        RemoteLog.line(this, "MainActivity auto room=${room.take(8)}…")
+        // 读已存 cfg
+        val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+        val url = prefs.getString("url", "") ?: ""
+        if (url.isEmpty()) {
+            Logx.add("没有存过网页地址")
+            RemoteLog.line(this, "没有存过网页地址")
+            autoMode = false
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            Logx.add("缺通知权限")
+            RemoteLog.line(this, "缺通知权限")
+            autoMode = false
+            return
+        }
+        if (ShareService.running) {
+            if (ShareService.currentRoom.equals(room, ignoreCase = true)) {
+                RemoteLog.line(this, "已在共享同一房间")
+                autoMode = false
+                return
+            }
+            startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP))
+            // 稍后再开
+            window.decorView.postDelayed({ startAutoShare(url, room, prefs) }, 800)
+            return
+        }
+        startAutoShare(url, room, prefs)
+    }
+
+    private fun startAutoShare(url: String, room: String, prefs: android.content.SharedPreferences) {
+        etUrl.setText(url)
+        etAuth.setText(prefs.getString("auth", "") ?: "")
+        etRoom.setText(room)
+        val q = prefs.getInt("quality", 0).coerceIn(0, qualityNames.size - 1)
+        spQuality.setSelection(q)
+        // 与 onStartClicked 同一条逻辑，但不弹权限框
+        val raw = url.trim()
+        val uri = Uri.parse(if (raw.startsWith("http")) raw else "https://$raw")
+        val host = uri.authority
+        if (host.isNullOrEmpty()) {
+            Logx.add("网页地址不对")
+            autoMode = false
+            return
+        }
+        pendingBase = (uri.scheme ?: "https") + "://" + host
+        pendingAuth = uri.getQueryParameter("auth") ?: etAuth.text.toString().trim()
+        pendingRoom = room
+        prefs.edit()
+            .putString("url", raw)
+            .putString("auth", pendingAuth)
+            .putString("room", pendingRoom)
+            .putInt("quality", q)
+            .apply()
+        launchCapture()
     }
 
     override fun onResume() {
@@ -213,6 +319,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "已经在共享中", Toast.LENGTH_SHORT).show()
             return
         }
+        autoMode = false
         val raw = etUrl.text.toString().trim()
         if (raw.isEmpty()) {
             Toast.makeText(this, "请填网页地址", Toast.LENGTH_SHORT).show()

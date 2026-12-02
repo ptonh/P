@@ -1,0 +1,183 @@
+package com.phoneshare.app
+
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * 把手机带到「以指定房间开始共享」：解锁（如需）→ 拉起 MainActivity(auto) → 点录屏授权。
+ * 单飞；PIN 10 分钟最多一次；绝不循环重试 PIN。
+ */
+object RemoteWake {
+    private val flying = AtomicBoolean(false)
+    @Volatile private var lastPinAt = 0L
+
+    /**
+     * @return true 已接手（后台线程会跑完）；false 单飞中被丢弃。
+     */
+    fun run(ctx: Context, room: String, reason: String): Boolean {
+        val app = ctx.applicationContext
+        if (!flying.compareAndSet(false, true)) {
+            RemoteLog.line(app, "单飞中，忽略 reason=$reason")
+            return false
+        }
+        Thread({
+            try {
+                doRun(app, room, reason)
+            } catch (e: Throwable) {
+                RemoteLog.line(app, "异常 ${e.javaClass.simpleName}")
+                report(app, -1, "异常")
+            } finally {
+                flying.set(false)
+            }
+        }, "remote-wake").start()
+        return true
+    }
+
+    private fun doRun(ctx: Context, room: String, reason: String) {
+        val t0 = SystemClock.elapsedRealtime()
+        RemoteLog.line(ctx, "开始 reason=$reason room=${room.take(8)}…")
+
+        // 1 前置
+        if (!ControlHandler.serviceEnabled()) {
+            report(ctx, 1, "无障碍未开启"); return
+        }
+        val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val locked = try { km.isKeyguardLocked } catch (_: Throwable) { false }
+        if (locked && !PinStore.has(ctx)) {
+            report(ctx, 1, "锁着但未设置PIN"); return
+        }
+
+        // 2/3 解锁
+        if (locked) {
+            val now = System.currentTimeMillis()
+            if (now - lastPinAt < 10 * 60 * 1000L) {
+                report(ctx, 3, "10分钟内已输过PIN"); return
+            }
+            lastPinAt = now
+            if (!unlock(ctx, km)) {
+                report(ctx, 3, "解锁失败"); return
+            }
+            RemoteLog.line(ctx, "解锁成功 耗时=${SystemClock.elapsedRealtime() - t0}ms")
+        } else {
+            RemoteLog.line(ctx, "已解锁，跳过PIN")
+        }
+
+        // 4 拉起 MainActivity
+        try {
+            val i = Intent(ctx, MainActivity::class.java)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            i.putExtra("wake_room", room)
+            i.putExtra("auto", true)
+            ctx.startActivity(i)
+            RemoteLog.line(ctx, "已拉起 MainActivity")
+        } catch (e: Throwable) {
+            report(ctx, 4, "拉起失败 ${e.javaClass.simpleName}"); return
+        }
+
+        // 5 点录屏框 button1（最多 8 秒）
+        val deadline = SystemClock.elapsedRealtime() + 8_000L
+        var clicked = false
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val svc = ControlService.instance
+            if (svc != null) {
+                svc.dumpWindows("remote-cap", writeIfUnchanged = true)
+                val hasDialog = TrialLog.snaps.any {
+                    it.pkg == "com.android.systemui" && it.id.contains("screen_share_permission_dialog")
+                }
+                if (hasDialog) {
+                    val ok = svc.clickByIdSystemUi("button1")
+                    RemoteLog.line(ctx, "点button1=$ok")
+                    if (ok) {
+                        clicked = true
+                        break
+                    }
+                }
+            }
+            sleep(400)
+        }
+        if (!clicked) {
+            // 也可能用户/系统已授权、直接进了服务
+            if (ShareService.running && ShareService.currentRoom.equals(room, ignoreCase = true)) {
+                report(ctx, 6, "成功(已在共享)")
+                return
+            }
+            report(ctx, 5, "录屏框未出现或未点到"); return
+        }
+
+        // 6 等 ShareService
+        val d2 = SystemClock.elapsedRealtime() + 15_000L
+        while (SystemClock.elapsedRealtime() < d2) {
+            if (ShareService.running && ShareService.currentRoom.equals(room, ignoreCase = true)) {
+                report(ctx, 6, "成功 耗时=${SystemClock.elapsedRealtime() - t0}ms")
+                return
+            }
+            sleep(400)
+        }
+        if (ShareService.running) {
+            report(ctx, 6, "共享已起但房间可能不同")
+        } else {
+            report(ctx, 6, "ShareService未启动")
+        }
+    }
+
+    private fun unlock(ctx: Context, km: KeyguardManager): Boolean {
+        val pin = PinStore.load(ctx) ?: run {
+            RemoteLog.line(ctx, "读不到PIN")
+            return false
+        }
+        try {
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "phoneshare:remote-wake"
+            )
+            wl.setReferenceCounted(false)
+            try { wl.acquire(20_000L) } catch (_: Throwable) {}
+            RemoteLog.line(ctx, "亮屏 isInteractive=${try { pm.isInteractive } catch (_: Throwable) { false }}")
+            sleep(800)
+            val svc = ControlService.instance ?: run {
+                RemoteLog.line(ctx, "无障碍实例空")
+                try { if (wl.isHeld) wl.release() } catch (_: Throwable) {}
+                return false
+            }
+            val swiped = try { svc.swipeUp() } catch (_: Throwable) { false }
+            RemoteLog.line(ctx, "上滑=$swiped")
+            if (!svc.waitPinPadStable(6_000L)) {
+                RemoteLog.line(ctx, "键盘没稳定")
+                try { if (wl.isHeld) wl.release() } catch (_: Throwable) {}
+                return false
+            }
+            RemoteLog.line(ctx, "键盘已稳定，开始输码")
+            for (ch in pin) {
+                if (ch !in '0'..'9') continue
+                val ok = try { svc.clickPinDigit(ch) } catch (_: Throwable) { false }
+                if (!ok) {
+                    RemoteLog.line(ctx, "数字键失败")
+                    try { if (wl.isHeld) wl.release() } catch (_: Throwable) {}
+                    return false
+                }
+                sleep(300)
+            }
+            sleep(2_000)
+            val still = try { km.isKeyguardLocked } catch (_: Throwable) { true }
+            try { if (wl.isHeld) wl.release() } catch (_: Throwable) {}
+            return !still
+        } finally {
+            pin.fill('\u0000')
+        }
+    }
+
+    private fun report(ctx: Context, step: Int, msg: String) {
+        RemoteLog.line(ctx, "结束 step=$step $msg")
+    }
+
+    private fun sleep(ms: Long) {
+        try { Thread.sleep(ms) } catch (_: InterruptedException) {}
+    }
+}

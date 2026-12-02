@@ -140,24 +140,60 @@ class ControlService : AccessibilityService() {
     fun clickTextOrParentSystemUi(exactText: String): Boolean =
         callOnMain(false) { clickTextOrParentInPkg("com.android.systemui", exactText) }
 
-    /** 锁屏数字：systemui、contentDescription 精确等于数字、可点击。优先 ACTION_CLICK。 */
+    /**
+     * 锁屏数字：systemui 中 contentDescription 精确等于该数字（不要求自身可点）。
+     * 优先节点 ACTION_CLICK → 可点父节点 → 节点中心坐标手势；找不到或坐标也被拒才 false。
+     * 日志只记「用节点点 / 用坐标点 / 失败」，不记数字。
+     */
     fun clickPinDigit(digit: Char): Boolean = callOnMain(false) {
         val s = digit.toString()
-        forEachRoot("com.android.systemui") { root ->
+        val ok = forEachRoot("com.android.systemui") { root ->
             val hit = findPinDigit(root, s) ?: return@forEachRoot false
-            val ok = try {
-                if (hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) true
-                else {
-                    val r = Rect()
-                    hit.getBoundsInScreen(r)
-                    gestureStroke(r.exactCenterX(), r.exactCenterY(), r.exactCenterX(), r.exactCenterY(), 60L)
+            try {
+                // 1) 自身 ACTION_CLICK
+                if (try { hit.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Throwable) { false }) {
+                    RemoteLog.line(this, "用节点点")
+                    if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+                    return@forEachRoot true
                 }
+                // 2) 向上找可点父节点
+                var p = try { hit.parent } catch (_: Throwable) { null }
+                var guard = 0
+                while (p != null && guard++ < 8) {
+                    val clicked = try {
+                        p.isClickable && p.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    } catch (_: Throwable) { false }
+                    if (clicked) {
+                        try { p.recycle() } catch (_: Throwable) {}
+                        RemoteLog.line(this, "用节点点")
+                        if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+                        return@forEachRoot true
+                    }
+                    val next = try { p.parent } catch (_: Throwable) { null }
+                    try { p.recycle() } catch (_: Throwable) {}
+                    p = next
+                }
+                // 3) 节点 bounds 中心坐标手势
+                val r = Rect()
+                try { hit.getBoundsInScreen(r) } catch (_: Throwable) {}
+                val gx = r.exactCenterX()
+                val gy = r.exactCenterY()
+                val gok = if (r.width() > 0 && r.height() > 0) {
+                    try { gestureStroke(gx, gy, gx, gy, 60L) } catch (_: Throwable) { false }
+                } else false
+                if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+                if (gok) {
+                    RemoteLog.line(this, "用坐标点")
+                    return@forEachRoot true
+                }
+                false
             } catch (_: Throwable) {
+                try { if (hit !== root) hit.recycle() } catch (_: Throwable) {}
                 false
             }
-            if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
-            ok
         }
+        if (!ok) RemoteLog.line(this, "失败")
+        ok
     }
 
     /** systemui 里 text/desc 包含任一片段（仅录屏下拉项用）。 */
@@ -437,9 +473,10 @@ class ControlService : AccessibilityService() {
         return null
     }
 
+    /** contentDescription 精确等于 digit，不要求 isClickable。 */
     private fun findPinDigit(node: AccessibilityNodeInfo, digit: String): AccessibilityNodeInfo? {
         val d = node.contentDescription?.toString()?.trim() ?: ""
-        if (d == digit && node.isClickable) return node
+        if (d == digit) return node
         val count = node.childCount
         for (i in 0 until count) {
             val c = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue

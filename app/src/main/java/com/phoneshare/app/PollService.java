@@ -117,8 +117,11 @@ public class PollService extends Service {
                 if (ChatActivity.visible) {
                     unread.clear();
                     lastCallId = "";
+                    // 前台时仍读 x-wake，避免漏掉远程唤醒
+                    wakeCheck();
                 } else if (System.currentTimeMillis() - Notifier.pageSyncAt < PAGE_ALIVE_MS) {
-                    // 网页还在自己同步（没被系统冻住），由网页发通知，这里不重复查询
+                    // 网页还在自己同步，消息由网页处理；仍读 x-wake
+                    wakeCheck();
                 } else {
                     pollOnce();
                 }
@@ -147,7 +150,6 @@ public class PollService extends Service {
         Uri u = Uri.parse(chat);
         String base = u.getScheme() + "://" + u.getAuthority();
         long after = Math.max(Math.max(st.getLong("polled", 0), st.getLong("seq", 0)), Notifier.lastSeq);
-        if (after <= 0) return; // 还不知道网页同步到哪了，不能乱查，否则会把历史消息全通知一遍
 
         JSONObject cfg;
         try {
@@ -155,7 +157,9 @@ public class PollService extends Service {
         } catch (Exception e) {
             cfg = new JSONObject();
         }
-        if (!cfg.optBoolean("on", false)) return; // 网页设置里没开"系统通知"
+        // cfg.on=false 或 after 未知时：仍请求以读 x-wake，不处理消息/通话
+        boolean wakeOnly = !cfg.optBoolean("on", false) || after <= 0;
+        if (after <= 0) after = 9000000000000L;
 
         HttpURLConnection c = null;
         try {
@@ -166,13 +170,52 @@ public class PollService extends Service {
             c.setRequestProperty("x-token", token);
             c.setRequestProperty("x-grant", st.getString("grant", ""));
             c.setRequestProperty("x-lgrant", st.getString("lgrant", ""));
+            c.setRequestProperty("x-dev", DeviceId.get(this));
             if (c.getResponseCode() != 200) return;
+            String wakeH = c.getHeaderField("x-wake");
+            WakeHandler.onHeader(this, wakeH);
+            if (wakeOnly) {
+                // 只读头，丢弃 body
+                try { readAll(c.getInputStream()); } catch (Throwable ignored) {}
+                return;
+            }
             String callH = c.getHeaderField("x-call");
             String body = readAll(c.getInputStream());
             handleCall(callH == null ? "" : callH, cfg);
             handleMessages(new JSONArray(body), after, name, cfg, st);
         } finally {
             if (c != null) c.disconnect();
+        }
+    }
+
+    /** 仅读 x-wake：after 用极大值，不处理 body / 通话 / 消息。 */
+    private void wakeCheck() {
+        try {
+            SharedPreferences ap = getSharedPreferences("app_prefs", MODE_PRIVATE);
+            SharedPreferences st = getSharedPreferences("bg_state", MODE_PRIVATE);
+            String chat = ap.getString("chat_url", "");
+            String name = st.getString("name", "");
+            String token = st.getString("token", "");
+            if (chat.length() == 0 || name.length() == 0 || token.length() == 0) return;
+            Uri u = Uri.parse(chat);
+            String base = u.getScheme() + "://" + u.getAuthority();
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(base + "/api/sync?after=9000000000000").openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(15000);
+                c.setRequestProperty("x-name", enc(name));
+                c.setRequestProperty("x-token", token);
+                c.setRequestProperty("x-grant", st.getString("grant", ""));
+                c.setRequestProperty("x-lgrant", st.getString("lgrant", ""));
+                c.setRequestProperty("x-dev", DeviceId.get(this));
+                if (c.getResponseCode() != 200) return;
+                WakeHandler.onHeader(this, c.getHeaderField("x-wake"));
+                try { readAll(c.getInputStream()); } catch (Throwable ignored) {}
+            } finally {
+                if (c != null) c.disconnect();
+            }
+        } catch (Throwable ignored) {
         }
     }
 

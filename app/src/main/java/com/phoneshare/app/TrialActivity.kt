@@ -70,6 +70,21 @@ class TrialActivity : Activity() {
         root.addView(btn("试验3：开始") { startPoll() })
         root.addView(btn("试验3：停止") { TrialPollService.stop(this) })
         root.addView(btn("查看统计") { showText("统计", TrialPollService.stats(this)) })
+        root.addView(btn("调试：RemoteWake（随机房间）") {
+            val room = (1..32).joinToString("") {
+                "0123456789abcdef".random().toString()
+            }
+            TrialLog.line(this, "调试 RemoteWake room=$room")
+            RemoteWake.run(this, room, "debug")
+            Toast.makeText(this, "已触发 RemoteWake，看 RemoteLog", Toast.LENGTH_SHORT).show()
+        })
+        root.addView(btn("查看远程唤醒日志") {
+            showText("RemoteLog", try {
+                RemoteLog.file(this).readText()
+            } catch (_: Throwable) {
+                "（无）"
+            })
+        })
         root.addView(btn("查看日志") { showText("日志", TrialLog.readLog(this)) })
         root.addView(btn("分享日志") { shareLog() })
         root.addView(btn("清空日志") {
