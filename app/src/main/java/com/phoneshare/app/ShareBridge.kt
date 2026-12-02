@@ -195,8 +195,12 @@ class ShareBridge(
     @JavascriptInterface
     fun rc(text: String): String {
         if (!originOk()) return badOrigin()
+        try {
+            val ctx = actRef.get()?.applicationContext
+            if (ctx != null) ControlHandler.init(ctx)
+        } catch (_: Throwable) {}
         if (!ControlHandler.serviceEnabled() &&
-            (text == "rc:begin" || text.startsWith("rc:auth:"))
+            (text == "rc:begin" || text.startsWith("rc:auth:") || text.startsWith("rc:acct:"))
         ) {
             try {
                 val ctx = actRef.get()?.applicationContext

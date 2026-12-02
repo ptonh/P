@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjection
 import android.net.Uri
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import org.json.JSONArray
@@ -185,9 +186,30 @@ class RtcSession(
         source = src
         val h = SurfaceTextureHelper.create("ScreenCap", eglBase.eglBaseContext)
         helper = h
+        val shareStartAt = SystemClock.elapsedRealtime()
         val cb = object : MediaProjection.Callback() {
             override fun onStop() {
-                Logx.add("系统停止了屏幕采集（通知栏或系统关闭了共享）")
+                val elapsed = SystemClock.elapsedRealtime() - shareStartAt
+                var interactive = false
+                var locked = false
+                var fg = "未知"
+                try {
+                    val pm = ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+                    interactive = pm.isInteractive
+                } catch (_: Throwable) {}
+                try {
+                    val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+                    locked = km.isKeyguardLocked
+                } catch (_: Throwable) {}
+                try {
+                    val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                    @Suppress("DEPRECATION")
+                    val tasks = am.getRunningTasks(1)
+                    if (tasks != null && tasks.isNotEmpty()) {
+                        fg = tasks[0].topActivity?.packageName ?: "未知"
+                    }
+                } catch (_: Throwable) {}
+                Logx.add("系统停止了屏幕采集 elapsed=${elapsed}ms interactive=$interactive locked=$locked fg=$fg")
                 stop("系统停止了屏幕采集")
             }
         }
@@ -532,7 +554,10 @@ class RtcSession(
                     st.lastRx = System.currentTimeMillis()
                     if (msg == "bye") st.peerBye = true
                     if (msg == "away") st.peerAway = true
-                    if (msg.startsWith("rc:")) ControlHandler.onMessage(msg) { r -> sendDc(ch, r) }
+                    if (msg.startsWith("rc:")) {
+                        try { ControlHandler.init(ctx.applicationContext) } catch (_: Throwable) {}
+                        ControlHandler.onMessage(msg) { r -> sendDc(ch, r) }
+                    }
                 }
             })
 

@@ -114,14 +114,17 @@ public class PollService extends Service {
     private void loop() {
         while (running) {
             try {
+                // 设备登记心跳 / 账号改名重登（仅唤醒开关开时）
+                try { DeviceReg.INSTANCE.onPollTick(this); } catch (Throwable ignored) {}
+                boolean wakeOn = false;
+                try { wakeOn = DeviceReg.INSTANCE.isWakeAllowed(this); } catch (Throwable ignored) {}
                 if (ChatActivity.visible) {
                     unread.clear();
                     lastCallId = "";
-                    // 前台时仍读 x-wake，避免漏掉远程唤醒
-                    wakeCheck();
+                    if (wakeOn) wakeCheck();
                 } else if (System.currentTimeMillis() - Notifier.pageSyncAt < PAGE_ALIVE_MS) {
-                    // 网页还在自己同步，消息由网页处理；仍读 x-wake
-                    wakeCheck();
+                    // 网页还在自己同步，消息由网页处理
+                    if (wakeOn) wakeCheck();
                 } else {
                     pollOnce();
                 }
@@ -170,10 +173,14 @@ public class PollService extends Service {
             c.setRequestProperty("x-token", token);
             c.setRequestProperty("x-grant", st.getString("grant", ""));
             c.setRequestProperty("x-lgrant", st.getString("lgrant", ""));
-            c.setRequestProperty("x-dev", DeviceId.get(this));
+            boolean wakeOn = false;
+            try { wakeOn = DeviceReg.INSTANCE.isWakeAllowed(this); } catch (Throwable ignored) {}
+            if (wakeOn) c.setRequestProperty("x-dev", DeviceId.get(this));
             if (c.getResponseCode() != 200) return;
-            String wakeH = c.getHeaderField("x-wake");
-            WakeHandler.onHeader(this, wakeH);
+            if (wakeOn) {
+                String wakeH = c.getHeaderField("x-wake");
+                WakeHandler.onHeader(this, wakeH);
+            }
             if (wakeOnly) {
                 // 只读头，丢弃 body
                 try { readAll(c.getInputStream()); } catch (Throwable ignored) {}

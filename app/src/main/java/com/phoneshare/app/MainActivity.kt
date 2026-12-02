@@ -20,6 +20,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -140,6 +141,47 @@ class MainActivity : Activity() {
         tip.textSize = 12f
         root.addView(tip)
 
+        val appPrefs = getSharedPreferences(DeviceReg.PREFS, Context.MODE_PRIVATE)
+        ControlHandler.init(applicationContext)
+
+        val cbControl = CheckBox(this)
+        cbControl.text = "允许被控制（关着时任何人不能控制，含管理员与配对码）"
+        cbControl.isChecked = appPrefs.getBoolean(DeviceReg.KEY_ALLOW_CONTROL, false)
+        cbControl.setOnCheckedChangeListener { _, on ->
+            appPrefs.edit().putBoolean(DeviceReg.KEY_ALLOW_CONTROL, on).apply()
+            if (!on) ControlHandler.onControlSwitchOff()
+            Logx.add(if (on) "允许被控制：开" else "允许被控制：关")
+        }
+        root.addView(cbControl)
+
+        val cbWake = CheckBox(this)
+        cbWake.text = "允许被远程唤醒"
+        cbWake.isChecked = appPrefs.getBoolean(DeviceReg.KEY_ALLOW_WAKE, false)
+        root.addView(cbWake)
+
+        val etDevName = field("设备名（唤醒列表显示，最长30字）", false)
+        etDevName.setText(DeviceReg.deviceName(this))
+        root.addView(etDevName)
+        cbWake.setOnCheckedChangeListener { _, on ->
+            appPrefs.edit().putBoolean(DeviceReg.KEY_ALLOW_WAKE, on).apply()
+            val nm = etDevName.text?.toString() ?: ""
+            DeviceReg.setDeviceName(this, nm)
+            if (on) {
+                DeviceReg.registerAsync(this, false)
+                Logx.add("允许被远程唤醒：开，已登记")
+            } else {
+                DeviceReg.registerAsync(this, true)
+                Logx.add("允许被远程唤醒：关，已撤销")
+            }
+        }
+        // 改名后若开关开着重新登记
+        etDevName.setOnFocusChangeListener { _, has ->
+            if (!has && cbWake.isChecked) {
+                DeviceReg.setDeviceName(this, etDevName.text?.toString() ?: "")
+                DeviceReg.registerAsync(this, false)
+            }
+        }
+
         val pinTip = TextView(this)
         pinTip.text = "远程唤醒解锁 PIN（仅 6 位数字，Keystore 加密保存，不写日志）"
         pinTip.textSize = 12f
@@ -203,9 +245,13 @@ class MainActivity : Activity() {
         if (!auto || room.isEmpty()) return
         autoMode = true
         RemoteLog.line(this, "MainActivity auto room=${room.take(8)}…")
-        // 读已存 cfg
+        // 读已存 cfg；为空时回退 app_prefs.video_url
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
-        val url = prefs.getString("url", "") ?: ""
+        var url = prefs.getString("url", "") ?: ""
+        if (url.isEmpty()) {
+            val ap = getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+            url = ap.getString("video_url", "") ?: ""
+        }
         if (url.isEmpty()) {
             Logx.add("没有存过网页地址")
             RemoteLog.line(this, "没有存过网页地址")
@@ -250,7 +296,14 @@ class MainActivity : Activity() {
             return
         }
         pendingBase = (uri.scheme ?: "https") + "://" + host
-        pendingAuth = uri.getQueryParameter("auth") ?: etAuth.text.toString().trim()
+        val authFromUrl = uri.getQueryParameter("auth")
+        pendingAuth = when {
+            !authFromUrl.isNullOrEmpty() -> authFromUrl
+            else -> {
+                val a = prefs.getString("auth", "") ?: ""
+                if (a.isNotEmpty()) a else etAuth.text.toString().trim()
+            }
+        }
         pendingRoom = room
         prefs.edit()
             .putString("url", raw)

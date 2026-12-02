@@ -44,7 +44,9 @@ object WakeHandler {
         val accepted = RemoteWake.run(ctx, room, "x-wake")
         if (accepted) {
             markDone(ctx, room)
-            RemoteLog.line(ctx, "x-wake 接受 room=${room.take(8)}… remain=${remain}s")
+            val t = System.currentTimeMillis()
+            RemoteLog.line(ctx, "x-wake 接受 room=${room.take(8)}… remain=${remain}s t=$t")
+            Logx.add("PollService 读到有效 x-wake 的时间 t=$t")
         } else {
             RemoteLog.line(ctx, "单飞中，本次未记录，下次轮询再试")
         }

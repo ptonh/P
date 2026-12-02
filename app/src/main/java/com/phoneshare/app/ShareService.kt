@@ -172,6 +172,23 @@ class ShareService : Service() {
         session = s
         ControlHandler.addStateListener(stateListener)
         s.start()
+        // B5：共享刚起来诊断
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            val km = getSystemService(KEYGUARD_SERVICE) as android.app.KeyguardManager
+            var fg = "未知"
+            try {
+                val am = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
+                @Suppress("DEPRECATION")
+                val tasks = am.getRunningTasks(1)
+                if (tasks != null && tasks.isNotEmpty()) {
+                    fg = tasks[0].topActivity?.packageName ?: "未知"
+                }
+            } catch (_: Throwable) {}
+            val t = System.currentTimeMillis()
+            Logx.add("房间创建完成的时间 t=$t room=$currentRoom interactive=${pm.isInteractive} locked=${km.isKeyguardLocked} fg=$fg")
+            RemoteLog.line(this, "房间创建完成 t=$t room=${currentRoom.take(8)}")
+        } catch (_: Throwable) {}
         return START_NOT_STICKY
     }
 

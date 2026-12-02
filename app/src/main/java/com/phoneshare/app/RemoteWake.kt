@@ -21,6 +21,10 @@ object RemoteWake {
      */
     fun run(ctx: Context, room: String, reason: String): Boolean {
         val app = ctx.applicationContext
+        if (!DeviceReg.isWakeAllowed(app)) {
+            RemoteLog.line(app, "远程唤醒开关未开")
+            return false
+        }
         if (!flying.compareAndSet(false, true)) {
             RemoteLog.line(app, "单飞中，忽略 reason=$reason")
             return false

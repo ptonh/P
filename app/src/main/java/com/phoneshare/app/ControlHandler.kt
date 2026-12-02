@@ -1,35 +1,44 @@
 package com.phoneshare.app
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * 远程控制的“门卫”：校验配对码、授权、限速，再把手势交给 ControlService 执行。
+ * 远程控制的“门卫”：校验配对码、账号票、授权、限速，再把手势交给 ControlService 执行。
  * 契约 C4 / C5（v1.2）：消息和函数名逐字对应，不要改。
- * 配对码不写进日志。
- *
- * v1.2 相对 v1.1 新增（不改已有函数）：
- *  isGranted() / isLocked() / revokeByUser() / resetLock() / addStateListener() / removeStateListener()
- *  累计错误上限（跨会话）、授权空闲超时、消息长度上限。
+ * 配对码 / 票 / nonce / token 不写进日志。
  */
 object ControlHandler {
-    private const val MAX_FAILS_SESSION = 3       // 每个会话最多输错次数
-    private const val MAX_FAILS_TOTAL = 9         // 跨会话累计输错次数上限，到了必须在手机上点“重置控制锁”
-    private const val IDLE_MS = 30 * 60 * 1000L   // C4 v2：授权后空闲 30 分钟自动撤销
-    private const val MAX_MSG_LEN = 200           // 超长消息直接丢弃
+    private const val MAX_FAILS_SESSION = 3
+    private const val MAX_FAILS_TOTAL = 9
+    private const val IDLE_MS = 30 * 60 * 1000L
+    private const val MAX_MSG_LEN = 200
+    private const val NONCE_TTL_MS = 60_000L
 
     private val rnd = SecureRandom()
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
     private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
+
+    @Volatile
+    private var appCtx: Context? = null
 
     /** 契约 C5：只传 "idle" 或 "granted"。 */
     @Volatile
@@ -45,10 +54,40 @@ object ControlHandler {
     private var winCount = 0
     private var lastNoAuthReply = 0L
     private var lastActivity = 0L
+    private var nonce = ""
+    private var nonceAt = 0L
 
-    // 当前会话的回复函数（会话结束时清掉），用于撤销/服务丢失时通知网页
     @Volatile
     private var replier: ((String) -> Unit)? = null
+
+    /** 重复调用无害；ShareBridge / RtcSession 在 onMessage 前各调一次。 */
+    @JvmStatic
+    fun init(ctx: Context) {
+        appCtx = ctx.applicationContext
+    }
+
+    /** 每次从 prefs 读，不缓存。 */
+    fun isControlAllowed(): Boolean {
+        val c = appCtx ?: return false
+        return c.getSharedPreferences(DeviceReg.PREFS, Context.MODE_PRIVATE)
+            .getBoolean(DeviceReg.KEY_ALLOW_CONTROL, false)
+    }
+
+    /** 总开关被关掉时调用：立刻撤销授权。 */
+    fun onControlSwitchOff() {
+        if (revoke()) {
+            Logx.add("控制：总开关已关，授权撤销")
+            safeReply("rc:rev")
+            notifyState("idle")
+        }
+    }
+
+    private fun safeReply(msg: String) {
+        val r = replier ?: return
+        main.post {
+            try { r(msg) } catch (_: Throwable) {}
+        }
+    }
 
     private val idleCheck = object : Runnable {
         override fun run() {
@@ -85,6 +124,8 @@ object ControlHandler {
             winStart = 0L
             winCount = 0
             lastNoAuthReply = 0L
+            nonce = ""
+            nonceAt = 0L
         }
         return c
     }
@@ -107,19 +148,197 @@ object ControlHandler {
     fun onMessage(msg: String, reply: (String) -> Unit) {
         if (!msg.startsWith("rc:")) return
         if (msg.length > MAX_MSG_LEN) return
-        replier = reply
+        // 包装：所有回包走主线程，避免 WebRTC / 后台线程直接调
+        val safe: (String) -> Unit = { m -> main.post { try { reply(m) } catch (_: Throwable) {} } }
+        replier = safe
         val body = msg.substring(3)
         when {
-            body.startsWith("auth:") -> handleAuth(body.substring(5).trim(), reply)
-            body == "begin" -> {
-                // C4 v2：打开控制入口；已授权直接 grant，未授权 noauth（页面保持输码框）
-                val g = synchronized(lock) { granted }
-                if (g) reply("rc:grant") else reply("rc:deny:noauth")
-            }
+            body.startsWith("auth:") -> handleAuth(body.substring(5).trim(), safe)
+            body.startsWith("acct:") -> handleAcct(body.substring(5).trim(), safe)
+            body == "begin" -> handleBegin(safe)
             body == "end" -> {
                 // C4 v2：只表示对方暂时退出控制界面，不撤销授权
             }
-            else -> handleCommand(body, reply)
+            else -> handleCommand(body, safe)
+        }
+    }
+
+    private fun handleBegin(reply: (String) -> Unit) {
+        if (!isControlAllowed()) {
+            reply("rc:deny:off")
+            return
+        }
+        val g = synchronized(lock) { granted }
+        if (g) {
+            reply("rc:grant")
+            return
+        }
+        val ctx = appCtx
+        if (ctx == null) {
+            reply("rc:deny:noauth")
+            return
+        }
+        val ap = ctx.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+        val st = ctx.getSharedPreferences("bg_state", Context.MODE_PRIVATE)
+        val chat = ap.getString("chat_url", "") ?: ""
+        val name = st.getString("name", "") ?: ""
+        val token = st.getString("token", "") ?: ""
+        if (chat.isNotEmpty() && name.isNotEmpty() && token.isNotEmpty()) {
+            val n = newNonce()
+            synchronized(lock) {
+                nonce = n
+                nonceAt = SystemClock.elapsedRealtime()
+            }
+            reply("rc:nonce:$n")
+        } else {
+            reply("rc:deny:noauth")
+        }
+    }
+
+    private fun newNonce(): String {
+        val bytes = ByteArray(8)
+        rnd.nextBytes(bytes)
+        return bytes.joinToString("") { b -> "%02x".format(b) }
+    }
+
+    /**
+     * rc:acct:<32位hex票>
+     * 验票在后台线程；成功后在 synchronized 里再检查总开关/locked/service/granted。
+     */
+    private fun handleAcct(ticket: String, reply: (String) -> Unit) {
+        if (!isControlAllowed()) {
+            reply("rc:deny:off")
+            return
+        }
+        if (ticket.length != 32 || ticket.any { it !in '0'..'9' && it !in 'a'..'f' }) {
+            reply("rc:deny:acct")
+            return
+        }
+        val pre = synchronized(lock) {
+            when {
+                locked -> "rc:deny:locked"
+                !serviceEnabled() -> "rc:deny:noperm"
+                granted -> "rc:grant"
+                else -> null
+            }
+        }
+        if (pre != null) {
+            reply(pre)
+            return
+        }
+        // 取并立刻作废 nonce（防重放）
+        val usedNonce = synchronized(lock) {
+            val now = SystemClock.elapsedRealtime()
+            if (nonce.isEmpty() || now - nonceAt > NONCE_TTL_MS) {
+                nonce = ""
+                null
+            } else {
+                val n = nonce
+                nonce = ""
+                nonceAt = 0L
+                n
+            }
+        }
+        if (usedNonce == null) {
+            reply("rc:deny:acct")
+            return
+        }
+        val ctx = appCtx
+        if (ctx == null) {
+            reply("rc:deny:acct")
+            return
+        }
+        Thread({
+            val result = verifyTicket(ctx, ticket, usedNonce)
+            // result: "ok" | "bad" | "net"
+            when (result) {
+                "ok" -> {
+                    // 二次检查：总开关仍开、未锁定、无障碍仍开、尚未授权
+                    // 总开关关 → off；已授权 → grant；其余不满足 → acct（不计入错误）
+                    var deny: String? = null
+                    var doGrant = false
+                    synchronized(lock) {
+                        when {
+                            !isControlAllowed() -> deny = "rc:deny:off"
+                            granted -> deny = "rc:grant"
+                            locked || !serviceEnabled() -> deny = "rc:deny:acct"
+                            else -> {
+                                granted = true
+                                totalFails = 0
+                                lastActivity = SystemClock.elapsedRealtime()
+                                doGrant = true
+                            }
+                        }
+                    }
+                    if (deny != null) {
+                        reply(deny!!)
+                    } else if (doGrant) {
+                        main.removeCallbacks(idleCheck)
+                        main.postDelayed(idleCheck, 30000L)
+                        notifyState("granted")
+                        Logx.add("控制：账号验证通过")
+                        reply("rc:grant")
+                    }
+                }
+                "bad" -> {
+                    val r = synchronized(lock) {
+                        attempts++
+                        totalFails++
+                        if (attempts >= MAX_FAILS_SESSION || totalFails >= MAX_FAILS_TOTAL) {
+                            locked = true
+                            "rc:deny:locked"
+                        } else {
+                            "rc:deny:acct"
+                        }
+                    }
+                    reply(r)
+                    Logx.add("控制：账号验证拒绝")
+                }
+                else -> {
+                    // 网络错误：不计入次数
+                    reply("rc:deny:acct")
+                    Logx.add("控制：账号验证网络失败")
+                }
+            }
+        }, "rc-verify").start()
+    }
+
+    /** @return "ok" | "bad" | "net"；不写票/nonce/token */
+    private fun verifyTicket(ctx: Context, ticket: String, nonceVal: String): String {
+        val ap = ctx.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+        val st = ctx.getSharedPreferences("bg_state", Context.MODE_PRIVATE)
+        val chat = ap.getString("chat_url", "") ?: return "net"
+        val name = st.getString("name", "") ?: return "net"
+        val token = st.getString("token", "") ?: return "net"
+        if (chat.isEmpty() || name.isEmpty() || token.isEmpty()) return "net"
+        val u = Uri.parse(chat)
+        val base = (u.scheme ?: "https") + "://" + (u.authority ?: return "net")
+        val body = JSONObject().put("ticket", ticket).put("nonce", nonceVal).toString()
+        var c: HttpURLConnection? = null
+        return try {
+            c = URL("$base/api/rc/verify").openConnection() as HttpURLConnection
+            c.requestMethod = "POST"
+            c.connectTimeout = 5000
+            c.readTimeout = 5000
+            c.doOutput = true
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            c.setRequestProperty("x-name", URLEncoder.encode(name, "UTF-8").replace("+", "%20"))
+            c.setRequestProperty("x-token", token)
+            c.setRequestProperty("x-grant", st.getString("grant", "") ?: "")
+            c.setRequestProperty("x-lgrant", st.getString("lgrant", "") ?: "")
+            OutputStreamWriter(c.outputStream, Charsets.UTF_8).use { it.write(body) }
+            val code = c.responseCode
+            if (code != 200) return "net"
+            val text = BufferedReader(InputStreamReader(c.inputStream, Charsets.UTF_8)).readText()
+            val jo = JSONObject(text)
+            if (!jo.optBoolean("ok", false)) return "bad"
+            val same = jo.optBoolean("same", false)
+            val adm = jo.optInt("adm", 0)
+            if (same || adm == 1) "ok" else "bad"
+        } catch (_: Throwable) {
+            "net"
+        } finally {
+            try { c?.disconnect() } catch (_: Throwable) {}
         }
     }
 
@@ -170,6 +389,10 @@ object ControlHandler {
     // ------------------------------------------------------------------ 内部
 
     private fun handleAuth(input: String, reply: (String) -> Unit) {
+        if (!isControlAllowed()) {
+            reply("rc:deny:off")
+            return
+        }
         val r = synchronized(lock) {
             when {
                 locked -> Pair("rc:deny:locked", false)
@@ -200,7 +423,8 @@ object ControlHandler {
             main.postDelayed(idleCheck, 30000L)
             notifyState("granted")
         } else if (r.first != "rc:grant") {
-            Logx.add("控制：授权被拒绝（" + r.first.substring(8) + "）")
+            val reason = if (r.first.length > 8) r.first.substring(8) else r.first
+            Logx.add("控制：授权被拒绝（$reason）")
         }
     }
 
