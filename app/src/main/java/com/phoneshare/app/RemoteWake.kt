@@ -1,5 +1,11 @@
 package com.phoneshare.app
 
+import android.provider.Settings
+import android.graphics.drawable.Icon
+import android.app.PendingIntent
+import android.app.NotificationManager
+import android.app.NotificationChannel
+import android.app.Notification
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
@@ -48,7 +54,9 @@ object RemoteWake {
 
         // 1 前置
         if (!ControlHandler.serviceEnabled()) {
-            report(ctx, 1, "无障碍未开启"); return
+            report(ctx, 1, "无障碍未开启")
+            notifyA11yOff(ctx, room)
+            return
         }
         val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val locked = try { km.isKeyguardLocked } catch (_: Throwable) { false }
@@ -128,6 +136,53 @@ object RemoteWake {
         } else {
             report(ctx, 6, "ShareService未启动")
         }
+    }
+
+
+    private fun notifyA11yOff(ctx: Context, room: String) {
+        if (isDoneA11y(ctx, room)) return
+        markDoneA11y(ctx, room)
+        try {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= 26) {
+                val ch = NotificationChannel("share", "屏幕共享", NotificationManager.IMPORTANCE_HIGH)
+                nm.createNotificationChannel(ch)
+            }
+            val open = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+            val pi = PendingIntent.getActivity(
+                ctx, 9001, open,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val b = if (Build.VERSION.SDK_INT >= 26) {
+                Notification.Builder(ctx, "share")
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(ctx)
+            }
+            b.setSmallIcon(Icon.createWithResource(ctx, android.R.drawable.ic_dialog_alert))
+                .setContentTitle("远程控制")
+                .setContentText("远程控制已被唤醒，但无障碍服务已关闭。点此重新开启")
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+            nm.notify(9001, b.build())
+            RemoteLog.line(ctx, "已通知：无障碍未开启")
+        } catch (e: Throwable) {
+            RemoteLog.line(ctx, "无障碍通知失败 " + e.javaClass.simpleName)
+        }
+    }
+
+    private fun isDoneA11y(ctx: Context, room: String): Boolean {
+        val s = ctx.getSharedPreferences("wake_a11y", Context.MODE_PRIVATE).getString("rooms", "") ?: ""
+        return s.split(',').any { it.equals(room, ignoreCase = true) }
+    }
+
+    private fun markDoneA11y(ctx: Context, room: String) {
+        val p = ctx.getSharedPreferences("wake_a11y", Context.MODE_PRIVATE)
+        val list = (p.getString("rooms", "") ?: "").split(',').filter { it.isNotEmpty() }.toMutableList()
+        list.removeAll { it.equals(room, ignoreCase = true) }
+        list.add(room)
+        while (list.size > 8) list.removeAt(0)
+        p.edit().putString("rooms", list.joinToString(",")).apply()
     }
 
     private fun unlock(ctx: Context, km: KeyguardManager): Boolean {

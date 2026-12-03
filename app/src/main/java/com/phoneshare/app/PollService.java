@@ -177,9 +177,11 @@ public class PollService extends Service {
             try { wakeOn = DeviceReg.INSTANCE.isWakeAllowed(this); } catch (Throwable ignored) {}
             if (wakeOn) c.setRequestProperty("x-dev", DeviceId.get(this));
             if (c.getResponseCode() != 200) return;
+            DeviceStatus.sample(this);
             if (wakeOn) {
                 String wakeH = c.getHeaderField("x-wake");
                 WakeHandler.onHeader(this, wakeH);
+                DeviceStatus.onProbeHeader(this, c.getHeaderField("x-probe"));
             }
             if (wakeOnly) {
                 // 只读头，丢弃 body
@@ -217,7 +219,9 @@ public class PollService extends Service {
                 c.setRequestProperty("x-lgrant", st.getString("lgrant", ""));
                 c.setRequestProperty("x-dev", DeviceId.get(this));
                 if (c.getResponseCode() != 200) return;
+                DeviceStatus.sample(this);
                 WakeHandler.onHeader(this, c.getHeaderField("x-wake"));
+                DeviceStatus.onProbeHeader(this, c.getHeaderField("x-probe"));
                 try { readAll(c.getInputStream()); } catch (Throwable ignored) {}
             } finally {
                 if (c != null) c.disconnect();

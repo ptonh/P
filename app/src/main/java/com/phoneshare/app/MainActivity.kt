@@ -11,6 +11,8 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import androidx.core.app.NotificationManagerCompat
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.ViewGroup
@@ -28,6 +30,7 @@ import android.widget.Toast
 class MainActivity : Activity() {
     private val REQ_CAPTURE = 1001
     private val REQ_NOTI = 1002
+    private val REQ_NOTI_PREP = 1003
 
     private lateinit var etUrl: EditText
     private lateinit var etAuth: EditText
@@ -37,6 +40,11 @@ class MainActivity : Activity() {
     private lateinit var tvLog: TextView
     private lateinit var scroll: ScrollView
     private lateinit var tvStatus: TextView
+    private lateinit var btnPrepA: Button
+    private lateinit var btnPrepT: Button
+    private lateinit var btnPrepL: Button
+    private lateinit var btnPrepP: Button
+    private lateinit var btnPrepMi: Button
     private var autoMode = false
     /** 唤醒指定的清晰度档位，-1 表示用手机保存的 */
     private var pendingWakeQ = -1
@@ -128,6 +136,64 @@ class MainActivity : Activity() {
         tip.textSize = 12f
         root.addView(tip)
 
+        val prepTitle = TextView(this)
+        prepTitle.text = "远程控制准备"
+        prepTitle.textSize = 16f
+        root.addView(prepTitle)
+        btnPrepA = Button(this)
+        btnPrepA.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        btnPrepA.setOnClickListener { ControlHandler.openSettings(this) }
+        root.addView(btnPrepA)
+        btnPrepT = Button(this)
+        btnPrepT.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        btnPrepT.setOnClickListener {
+            if (Build.VERSION.SDK_INT >= 33) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTI_PREP)
+            } else {
+                try {
+                    val i = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    startActivity(i)
+                } catch (_: Throwable) {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+            }
+        }
+        root.addView(btnPrepT)
+        btnPrepL = Button(this)
+        btnPrepL.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        btnPrepL.setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            } catch (_: Throwable) {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
+        }
+        root.addView(btnPrepL)
+        btnPrepP = Button(this)
+        btnPrepP.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        btnPrepP.setOnClickListener {
+            try { etPin.requestFocus() } catch (_: Throwable) {}
+        }
+        root.addView(btnPrepP)
+        val miTip = TextView(this)
+        miTip.text = "请在本应用权限页手动打开：后台弹出界面、锁屏显示、自启动"
+        miTip.textSize = 12f
+        root.addView(miTip)
+        btnPrepMi = Button(this)
+        btnPrepMi.text = "小米专有权限 · 去设置"
+        btnPrepMi.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        btnPrepMi.setOnClickListener {
+            try {
+                val i = Intent("miui.intent.action.APP_PERM_EDITOR")
+                i.putExtra("extra_pkgname", packageName)
+                startActivity(i)
+            } catch (_: Throwable) {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            }
+        }
+        root.addView(btnPrepMi)
+
         val appPrefs = getSharedPreferences(DeviceReg.PREFS, Context.MODE_PRIVATE)
         ControlHandler.init(applicationContext)
 
@@ -210,6 +276,7 @@ class MainActivity : Activity() {
         root.addView(scroll)
 
         setContentView(root)
+        refreshPrepChecklist()
         handleWakeIntent(intent)
     }
 
@@ -313,6 +380,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         ControlHandler.addStateListener(stateListener)
+        refreshPrepChecklist()
         tvLog.text = Logx.all() + "\n"
         scrollToEnd()
         updateStatus()
@@ -405,9 +473,24 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshPrepChecklist() {
+        if (!::btnPrepA.isInitialized) return
+        val a = ControlHandler.serviceEnabled()
+        btnPrepA.text = if (a) "无障碍服务 · 已开" else "无障碍服务 · 未开启，点此开启"
+        val tOk = try { NotificationManagerCompat.from(this).areNotificationsEnabled() } catch (_: Throwable) { false }
+        btnPrepT.text = if (tOk) "通知权限 · 已开" else "通知权限 · 未开启，点此开启"
+        val lOk = Settings.canDrawOverlays(this)
+        btnPrepL.text = if (lOk) "悬浮窗权限 · 已开" else "悬浮窗权限 · 未开启，点此开启"
+        val pOk = PinStore.has(this)
+        btnPrepP.text = if (pOk) "解锁 PIN · 已保存" else "解锁 PIN · 未保存，点此设置"
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_NOTI) launchCapture() // 不管有没有允许通知，都继续（没有通知也能共享，只是看不到通知栏提示）
+        when (requestCode) {
+            REQ_NOTI -> launchCapture()
+            REQ_NOTI_PREP -> refreshPrepChecklist()
+        }
     }
 
     private fun launchCapture() {
@@ -445,9 +528,16 @@ class MainActivity : Activity() {
             .putExtra("short", qualityShort[q])
             .putExtra("kbps", qualityKbps[q])
             .putExtra("wake", autoMode)
-        Logx.add("开始共享：房间「" + pendingRoom + "」，清晰度 " + qualityNames[q] + if (autoMode) "（唤醒）" else "")
+        val wasWake = autoMode
+        Logx.add("开始共享：房间「" + pendingRoom + "」，清晰度 " + qualityNames[q] + if (wasWake) "（唤醒）" else "")
         autoMode = false
         pendingWakeQ = -1
         startForegroundService(svc)
+        if (wasWake) {
+            try {
+                moveTaskToBack(true)
+                Logx.add("唤醒共享：已退回后台")
+            } catch (_: Throwable) {}
+        }
     }
 }

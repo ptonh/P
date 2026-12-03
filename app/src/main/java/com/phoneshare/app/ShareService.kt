@@ -14,6 +14,11 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.graphics.PixelFormat
+import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 
 /**
  * 前台服务：独立共享（RtcSession）与原生桥共享（NativeShare）共用。
@@ -57,6 +62,7 @@ class ShareService : Service() {
     private var startedByWake = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
+    private var keepScreenView: View? = null
     private val handler = Handler(Looper.getMainLooper())
 
     private val stateListener: (String) -> Unit = { st ->
@@ -239,25 +245,71 @@ class ShareService : Service() {
     }
 
     private fun acquireScreenWake(why: String) {
-        if (screenWakeLock?.isHeld == true) return
-        try {
-            val pm = getSystemService(POWER_SERVICE) as PowerManager
-            @Suppress("DEPRECATION")
-            val wl = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "phoneshare:screen")
-            wl.setReferenceCounted(false)
-            wl.acquire(6 * 60 * 60 * 1000L)
-            screenWakeLock = wl
-            Logx.add("屏幕锁获取：$why")
-        } catch (_: Throwable) {
+        if (screenWakeLock?.isHeld != true) {
+            try {
+                val pm = getSystemService(POWER_SERVICE) as PowerManager
+                @Suppress("DEPRECATION")
+                val wl = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "phoneshare:screen")
+                wl.setReferenceCounted(false)
+                wl.acquire(6 * 60 * 60 * 1000L)
+                screenWakeLock = wl
+                Logx.add("屏幕锁获取：$why")
+            } catch (_: Throwable) {
+            }
         }
+        addKeepScreenOverlay(why)
     }
 
     private fun releaseScreenWake(why: String) {
-        val wl = screenWakeLock ?: return
+        val wl = screenWakeLock
         screenWakeLock = null
+        if (wl != null) {
+            try {
+                if (wl.isHeld) wl.release()
+                Logx.add("屏幕锁释放：$why")
+            } catch (_: Throwable) {
+            }
+        }
+        removeKeepScreenOverlay(why)
+    }
+
+    private fun addKeepScreenOverlay(why: String) {
+        if (keepScreenView != null) return
         try {
-            if (wl.isHeld) wl.release()
-            Logx.add("屏幕锁释放：$why")
+            if (!Settings.canDrawOverlays(this)) {
+                Logx.add("无悬浮窗权限，无法跨应用保持亮屏")
+                return
+            }
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            val v = View(this)
+            v.setBackgroundColor(0)
+            val lp = WindowManager.LayoutParams(
+                1, 1,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            )
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.x = 0
+            lp.y = 0
+            lp.alpha = 0f
+            wm.addView(v, lp)
+            keepScreenView = v
+            Logx.add("跨应用亮屏悬浮窗已加：$why")
+        } catch (e: Throwable) {
+            Logx.add("跨应用亮屏悬浮窗失败 " + e.javaClass.simpleName)
+        }
+    }
+
+    private fun removeKeepScreenOverlay(why: String) {
+        val v = keepScreenView ?: return
+        keepScreenView = null
+        try {
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            wm.removeView(v)
+            Logx.add("跨应用亮屏悬浮窗已移除：$why")
         } catch (_: Throwable) {
         }
     }
