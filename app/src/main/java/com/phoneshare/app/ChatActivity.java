@@ -1271,7 +1271,7 @@ public class ChatActivity extends Activity {
             shareBridge.onActivityResult(requestCode, resultCode, data);
             return;
         }
-        if (nativeLan != null && requestCode == NativeLan.REQ_LAN_FILES) {
+        if (nativeLan != null && (requestCode == NativeLan.REQ_LAN_FILES || requestCode == NativeLan.REQ_LAN_SCAN)) {
             nativeLan.onActivityResult(requestCode, resultCode, data);
             return;
         }

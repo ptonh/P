@@ -10,6 +10,7 @@ import android.webkit.WebView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import com.google.zxing.integration.android.IntentIntegrator
 import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.ArrayDeque
@@ -58,6 +59,8 @@ class NativeLan(
 
     private var server: LanServer? = null
     private var fetcher: LanFetcher? = null
+    private var sig: LanSignal? = null
+    @Volatile private var scanReq: String = ""
 
     fun setMainUrl(url: String?) {
         mainHost = hostOf(url)
@@ -95,7 +98,7 @@ class NativeLan(
     @JavascriptInterface
     fun version(): Int {
         if (!originOk()) return 0
-        return 2
+        return 3   // v1.3：高速通道可走 HTTPS（serve 的 opt.tls、fetch 的 5 参数重载）
     }
 
     @JavascriptInterface
@@ -159,6 +162,7 @@ class NativeLan(
     }
 
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_LAN_SCAN) { onScanResult(resultCode, data); return }
         if (requestCode != REQ_LAN_FILES) return
         val req = pendingReq
         if (resultCode != Activity.RESULT_OK || data == null) {
@@ -274,29 +278,45 @@ class NativeLan(
             val srv = LanServer(appCtx)
             server = srv
             srv.onEvent = { jo -> emit(jo) }
-            if (!srv.start(ip, peer, entries)) {
+            val wantTls = opts.optInt("tls", 0) == 1
+            if (!srv.start(ip, peer, entries, wantTls)) {
                 server = null
                 return """{"ok":false,"err":"no_net"}"""
             }
             LanService.start(appCtx)
-            JSONObject()
+            val res = JSONObject()
                 .put("ok", true)
                 .put("ip", srv.bindIp)
                 .put("port", srv.port)
                 .put("token", srv.token)
-                .put("base", "http://${srv.bindIp}:${srv.port}")
-                .toString()
+            if (srv.fp.isNotEmpty()) {
+                // 证书生成并自检通过：改走 HTTPS，把指纹交给网页（它会经聊天数据通道转给对方）
+                res.put("base", "https://${srv.bindIp}:${srv.port}").put("tls", 1).put("fp", srv.fp)
+            } else {
+                res.put("base", "http://${srv.bindIp}:${srv.port}")
+            }
+            res.toString()
         } catch (e: Exception) {
             JSONObject().put("ok", false).put("err", e.message ?: "serve").toString()
         }
     }
 
     @JavascriptInterface
-    fun fetch(req: String, baseUrl: String, token: String, filesJson: String): String {
+    fun fetch(req: String, baseUrl: String, token: String, filesJson: String): String =
+        fetchImpl(req, baseUrl, token, filesJson, "")
+
+    /** v1.3：fp 非空 = 走 HTTPS 并只信这个证书指纹（SHA-256 小写十六进制 64 位） */
+    @JavascriptInterface
+    fun fetch(req: String, baseUrl: String, token: String, filesJson: String, fp: String): String =
+        fetchImpl(req, baseUrl, token, filesJson, fp)
+
+    private fun fetchImpl(req: String, baseUrl: String, token: String, filesJson: String, fpRaw: String): String {
         if (!originOk()) return badOrigin()
         if (fetcher?.isActive() == true) return """{"ok":false,"err":"busy"}"""
+        val pin = fpRaw.trim().lowercase()
+        if (pin.isNotEmpty() && !pin.matches(Regex("^[0-9a-f]{64}$"))) return """{"ok":false,"err":"bad_fp"}"""
         // sync validate baseUrl
-        if (!validBase(baseUrl)) return """{"ok":false,"err":"bad_url"}"""
+        if (!validBase(baseUrl, pin.isNotEmpty())) return """{"ok":false,"err":"bad_url"}"""
         if (token.isEmpty() || token.length > 200) return """{"ok":false,"err":"bad_url"}"""
         val files = try { JSONArray(filesJson) } catch (_: Exception) {
             return """{"ok":false,"err":"bad_files"}"""
@@ -315,6 +335,7 @@ class NativeLan(
         val f = LanFetcher(appCtx)
         fetcher = f
         f.onEvent = { jo -> emit(jo) }
+        f.pinFp = pin
         LanService.start(appCtx)
         f.fetchBatch(req, baseUrl, token, files) {
             if (!f.isActive()) {
@@ -327,9 +348,10 @@ class NativeLan(
         return """{"ok":true}"""
     }
 
-    private fun validBase(baseUrl: String): Boolean {
+    private fun validBase(baseUrl: String, tls: Boolean): Boolean {
         return try {
-            if (!baseUrl.startsWith("http://")) return false
+            // 有指纹才允许 https://；没指纹只允许 http://（不接受不带指纹的 https）
+            if (!baseUrl.startsWith(if (tls) "https://" else "http://")) return false
             val u = java.net.URL(baseUrl)
             if (!u.userInfo.isNullOrEmpty()) return false
             val host = u.host ?: return false
@@ -715,7 +737,96 @@ class NativeLan(
         return server?.isRunning() == true || fetcher?.isActive() == true || saveHandles.isNotEmpty()
     }
 
+    // ------------------------------------------------------------------ 扫码连接（契约 v1.3 扩展）
+
+    /**
+     * 打开相机扫二维码（ZXing 离线，不用 Google 服务）。结果事件：
+     *   {e:"qr", req, text}            扫到了
+     *   {e:"qr", req, err:"cancel"}    取消 / 没扫到 / 没有相机权限
+     *   {e:"qr", req, err:"fail"}      打不开扫码界面
+     */
+    @JavascriptInterface
+    fun scanQr(req: String): String {
+        if (!originOk()) return badOrigin()
+        val act = actRef.get() ?: return """{"ok":false,"err":"noactivity"}"""
+        scanReq = req
+        main.post {
+            try {
+                IntentIntegrator(act)
+                    .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+                    .setPrompt("对准对方的二维码")
+                    .setBeepEnabled(false)
+                    .setOrientationLocked(false)
+                    .setRequestCode(REQ_LAN_SCAN)
+                    .initiateScan()
+            } catch (e: Throwable) {
+                emit(JSONObject().put("e", "qr").put("req", scanReq).put("err", "fail"))
+            }
+        }
+        return """{"ok":true}"""
+    }
+
+    private fun onScanResult(resultCode: Int, data: Intent?) {
+        val req = scanReq
+        // zxing-android-embedded 的结果放在 Intent 的 SCAN_RESULT 里
+        val text = if (resultCode == Activity.RESULT_OK) data?.getStringExtra("SCAN_RESULT") else null
+        if (!text.isNullOrEmpty() && text.length <= 8192) {
+            emit(JSONObject().put("e", "qr").put("req", req).put("text", text))
+        } else {
+            emit(JSONObject().put("e", "qr").put("req", req).put("err", "cancel"))
+        }
+    }
+
+    /**
+     * 出码的一方：临时开一个只收一个应答的端点，返回 {ok, ip, port, token}（令牌和应答都不写日志）。
+     * 事件：{e:"sigAnswer", req, code} 收到应答；{e:"sigExpire", req} 超时 / 令牌错太多（没收到应答）。
+     */
+    @JavascriptInterface
+    fun sigOpen(req: String): String {
+        if (!originOk()) return badOrigin()
+        return try {
+            val info = JSONObject(netInfo())
+            val ip = info.optString("ip", "")
+            if (ip.isEmpty()) return """{"ok":false,"err":"no_net"}"""
+            sig?.close(silent = true)
+            val s = LanSignal(appCtx)
+            sig = s
+            s.onAnswer = { code -> emit(JSONObject().put("e", "sigAnswer").put("req", req).put("code", code)) }
+            s.onExpire = { emit(JSONObject().put("e", "sigExpire").put("req", req)) }
+            if (!s.open(ip)) {
+                sig = null
+                return """{"ok":false,"err":"no_net"}"""
+            }
+            JSONObject().put("ok", true).put("ip", s.bindIp).put("port", s.port).put("token", s.tokenOut).toString()
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("err", e.message ?: "sig").toString()
+        }
+    }
+
+    /** 扫码的一方：把应答码直接发给出码方的端点。事件：{e:"sigSent", req, ok, err}。 */
+    @JavascriptInterface
+    fun sigSend(req: String, base: String, token: String, code: String): String {
+        if (!originOk()) return badOrigin()
+        if (!base.startsWith("http://") || !validBase(base, false)) return """{"ok":false,"err":"bad_url"}"""
+        if (token.isEmpty() || token.length > 200) return """{"ok":false,"err":"bad_url"}"""
+        if (code.isEmpty() || code.toByteArray(Charsets.UTF_8).size > LanSignal.MAX_BODY) return """{"ok":false,"err":"bad_arg"}"""
+        io.execute {
+            val err = LanSignal.post(appCtx, base, token, code)
+            emit(JSONObject().put("e", "sigSent").put("req", req).put("ok", err == null).put("err", err ?: ""))
+        }
+        return """{"ok":true}"""
+    }
+
+    @JavascriptInterface
+    fun sigClose(): String {
+        if (!originOk()) return badOrigin()
+        try { sig?.close(silent = true) } catch (_: Exception) {}
+        sig = null
+        return """{"ok":true}"""
+    }
+
     fun release() {
+        try { sig?.close(silent = true) } catch (_: Exception) {}
         for (id in saveHandles.keys.toList()) {
             try { saveAbortInternal(id) } catch (_: Exception) {}
         }
@@ -727,6 +838,7 @@ class NativeLan(
 
     companion object {
         const val REQ_LAN_FILES = 5
+        const val REQ_LAN_SCAN = 6
         private val ledgerCleaned = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile private var watcherStop = false
         @Volatile private var watcherStarted = false

@@ -14,7 +14,9 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.security.MessageDigest
 import java.security.SecureRandom
+import javax.net.ssl.SSLServerSocket
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -38,11 +40,17 @@ class LanServer(private val ctx: Context) {
     private val pool = Executors.newCachedThreadPool()
     private val slots = Semaphore(2)
     private val files = ConcurrentHashMap<String, Entry>()
+    // 整文件 SHA-256（小写十六进制）：服务一启动就在后台逐个算好；"ERR" = 这个文件读不了。接收方走 GET /h/<id>?t=<token> 取
+    private val hashes = ConcurrentHashMap<String, String>()
+    @Volatile private var gen = 0
     private val activeByKey = ConcurrentHashMap<String, Socket>()
     private val lastWriteMap = ConcurrentHashMap<Socket, AtomicLong>()
     @Volatile var token: String = ""
         private set
     @Volatile var bindIp: String = ""
+        private set
+    // 非空 = 本次服务走 HTTPS，值是证书指纹（SHA-256 小写十六进制）；空 = 明文 HTTP
+    @Volatile var fp: String = ""
         private set
     @Volatile var port: Int = 0
         private set
@@ -54,7 +62,7 @@ class LanServer(private val ctx: Context) {
 
     fun isRunning(): Boolean = running.get()
 
-    fun start(bind: String, peer: String?, entries: List<Entry>): Boolean {
+    fun start(bind: String, peer: String?, entries: List<Entry>, tls: Boolean = false): Boolean {
         stop()
         if (entries.isEmpty()) return false
         files.clear()
@@ -63,16 +71,39 @@ class LanServer(private val ctx: Context) {
         peerIp = peer?.takeIf { it.isNotEmpty() }
         bindIp = bind
         return try {
-            val ss = ServerSocket(0, 50, InetAddress.getByName(bind))
+            // 证书生成（含回环握手自检）失败、或 TLS 套接字建不出来：都退回明文 HTTP，不报错（网页端看到没有 tls / fp 就照旧走 http）
+            var tb: LanTls.Server? = null
+            var made: ServerSocket? = null
+            if (tls) {
+                try {
+                    val t = LanTls.newServer()
+                    if (t != null) {
+                        val s = t.ctx.serverSocketFactory.createServerSocket(0, 50, InetAddress.getByName(bind))
+                        if (s is SSLServerSocket) LanTls.harden(s)
+                        made = s
+                        tb = t
+                    }
+                } catch (e: Throwable) {
+                    Logx.add("LanServer 加密不可用，退回明文: " + e.javaClass.simpleName)
+                    made = null
+                    tb = null
+                }
+            }
+            val ss: ServerSocket = made ?: ServerSocket(0, 50, InetAddress.getByName(bind))
+            fp = tb?.fp ?: ""
             server = ss
             port = ss.localPort
             running.set(true)
             lastActive.set(System.currentTimeMillis())
             thread = Thread({ acceptLoop(ss) }, "LanServer").also { it.isDaemon = true; it.start() }
             pool.execute { idleWatch() }
+            hashes.clear()
+            gen++
+            startHashing(entries.toList(), gen)
             true
         } catch (e: Exception) {
             Logx.add("LanServer 启动失败: " + e.message)
+            fp = ""
             running.set(false)
             false
         }
@@ -81,7 +112,10 @@ class LanServer(private val ctx: Context) {
     fun stop() {
         if (!running.getAndSet(false) && server == null) return
         running.set(false)
+        gen++
+        hashes.clear()
         token = ""
+        fp = ""
         files.clear()
         try { server?.close() } catch (_: Throwable) {}
         server = null
@@ -193,9 +227,14 @@ class LanServer(private val ctx: Context) {
             val query = if (qIdx >= 0) pathQ.substring(qIdx + 1) else ""
             val params = parseQuery(query)
             val t = params["t"] ?: ""
-            if (t != token || token.isEmpty()) {
+            val tk = token
+            if (tk.isEmpty() || !MessageDigest.isEqual(t.toByteArray(Charsets.UTF_8), tk.toByteArray(Charsets.UTF_8))) {
                 Logx.add("LanServer token 不符或服务已停")
                 reply(socket, 403, "Forbidden", 0)
+                return
+            }
+            if (path.startsWith("/h/")) {
+                serveHash(socket, path.substring(3))
                 return
             }
             if (!path.startsWith("/f/")) {
@@ -412,6 +451,59 @@ class LanServer(private val ctx: Context) {
             if (ins.read() < 0) break
             left--
         }
+    }
+
+    private fun startHashing(list: List<Entry>, g: Int) {
+        pool.execute {
+            for (e in list) {
+                if (!running.get() || gen != g) return@execute
+                val h = try { sha256Of(e.uri, g) } catch (_: Exception) { null }
+                if (!running.get() || gen != g) return@execute
+                hashes[e.id] = h ?: "ERR"
+            }
+        }
+    }
+
+    private fun sha256Of(uri: Uri, g: Int): String? {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(256 * 1024)
+        val ins = ctx.contentResolver.openInputStream(uri) ?: return null
+        ins.use {
+            while (true) {
+                if (!running.get() || gen != g) return null
+                val n = it.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        val sb = StringBuilder(64)
+        for (b in md.digest()) sb.append(String.format("%02x", b))
+        return sb.toString()
+    }
+
+    /** GET /h/<id>?t=…：200 + 64 位十六进制 = 整文件 SHA-256；202 = 还在算；404 = 没有（旧版没有这个接口，也是 404） */
+    private fun serveHash(socket: Socket, id: String) {
+        if (!files.containsKey(id)) {
+            reply(socket, 404, "Not Found", 0)
+            return
+        }
+        val h = hashes[id]
+        if (h == null) {
+            reply(socket, 202, "Pending", 0)
+            return
+        }
+        if (h == "ERR") {
+            reply(socket, 404, "No Hash", 0)
+            return
+        }
+        try {
+            val body = h.toByteArray(Charsets.ISO_8859_1)
+            val o = socket.getOutputStream()
+            val hd = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + body.size + "\r\nConnection: close\r\n\r\n"
+            o.write(hd.toByteArray(Charsets.ISO_8859_1))
+            o.write(body)
+            o.flush()
+        } catch (_: Exception) {}
     }
 
     private fun reply(socket: Socket, code: Int, msg: String, totalSize: Long) {

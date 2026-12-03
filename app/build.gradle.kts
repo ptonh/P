@@ -11,8 +11,8 @@ android {
         applicationId = "com.phoneshare.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 24
-        versionName = "0.4-wake5"
+        versionCode = 25
+        versionName = "0.5-lan-wake6"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -31,4 +31,6 @@ dependencies {
     implementation("io.github.webrtc-sdk:android:125.6422.06.1")
     // 旧壳 NotificationCompat 等（任务包5允许的唯一新增依赖）
     implementation("androidx.core:core:1.12.0")
+    // 扫码连接：离线二维码扫描（ZXing，不依赖 Google 服务，华为等无 GMS 机型也能用）。minSdk 26 满足它的最低要求（24）
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }
