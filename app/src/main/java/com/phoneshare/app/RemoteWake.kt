@@ -19,7 +19,7 @@ object RemoteWake {
     /**
      * @return true 已接手（后台线程会跑完）；false 单飞中被丢弃。
      */
-    fun run(ctx: Context, room: String, reason: String): Boolean {
+    fun run(ctx: Context, room: String, reason: String, quality: Int = -1): Boolean {
         val app = ctx.applicationContext
         if (!DeviceReg.isWakeAllowed(app)) {
             RemoteLog.line(app, "远程唤醒开关未开")
@@ -31,7 +31,7 @@ object RemoteWake {
         }
         Thread({
             try {
-                doRun(app, room, reason)
+                doRun(app, room, reason, quality)
             } catch (e: Throwable) {
                 RemoteLog.line(app, "异常 ${e.javaClass.simpleName}")
                 report(app, -1, "异常")
@@ -42,7 +42,7 @@ object RemoteWake {
         return true
     }
 
-    private fun doRun(ctx: Context, room: String, reason: String) {
+    private fun doRun(ctx: Context, room: String, reason: String, quality: Int) {
         val t0 = SystemClock.elapsedRealtime()
         RemoteLog.line(ctx, "开始 reason=$reason room=${room.take(8)}…")
 
@@ -56,16 +56,16 @@ object RemoteWake {
             report(ctx, 1, "锁着但未设置PIN"); return
         }
 
-        // 2/3 解锁
+        // 2/3 解锁（10 分钟限制只计「输了没解开」）
         if (locked) {
             val now = System.currentTimeMillis()
-            if (now - lastPinAt < 10 * 60 * 1000L) {
-                report(ctx, 3, "10分钟内已输过PIN"); return
+            if (lastPinAt > 0 && now - lastPinAt < 10 * 60 * 1000L) {
+                report(ctx, 3, "10分钟内输错过PIN"); return
             }
-            lastPinAt = now
             if (!unlock(ctx, km)) {
                 report(ctx, 3, "解锁失败"); return
             }
+            lastPinAt = 0L // 成功则清零
             RemoteLog.line(ctx, "解锁成功 耗时=${SystemClock.elapsedRealtime() - t0}ms")
         } else {
             RemoteLog.line(ctx, "已解锁，跳过PIN")
@@ -77,6 +77,7 @@ object RemoteWake {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             i.putExtra("wake_room", room)
             i.putExtra("auto", true)
+            if (quality in 0..2) i.putExtra("wake_q", quality)
             ctx.startActivity(i)
             RemoteLog.line(ctx, "已拉起 MainActivity")
         } catch (e: Throwable) {
@@ -158,19 +159,28 @@ object RemoteWake {
                 return false
             }
             RemoteLog.line(ctx, "键盘已稳定，开始输码")
+            var pressed = 0
             for (ch in pin) {
                 if (ch !in '0'..'9') continue
                 val ok = try { svc.clickPinDigit(ch) } catch (_: Throwable) { false }
                 if (!ok) {
                     RemoteLog.line(ctx, "数字键失败")
                     try { if (wl.isHeld) wl.release() } catch (_: Throwable) {}
+                    // 至少点过一位才记输错限制
+                    if (pressed > 0) lastPinAt = System.currentTimeMillis()
                     return false
                 }
+                pressed++
                 sleep(300)
             }
             sleep(2_000)
             val still = try { km.isKeyguardLocked } catch (_: Throwable) { true }
             try { if (wl.isHeld) wl.release() } catch (_: Throwable) {}
+            if (still && pressed > 0) {
+                // 输了但没解开
+                lastPinAt = System.currentTimeMillis()
+            }
+            if (!still) lastPinAt = 0L
             return !still
         } finally {
             pin.fill('\u0000')

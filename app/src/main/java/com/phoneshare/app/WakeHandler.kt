@@ -4,7 +4,8 @@ import android.content.Context
 
 /**
  * 解析 x-wake 响应头并触发 RemoteWake。
- * 格式："<房间名>.<剩余秒数>[.<设备ID>]"，房间名 32 位十六进制、不含点。
+ * 格式：room(32hex).seconds.dev[.quality]
+ * quality 可选，只认 0/1/2；缺失或非法当作未指定。
  */
 object WakeHandler {
     private const val PREFS = "wake_done"
@@ -14,8 +15,9 @@ object WakeHandler {
     @JvmStatic
     fun onHeader(ctx: Context, value: String?) {
         if (value.isNullOrBlank()) return
-        val parts = value.trim().split('.')
-        if (parts.size < 2 || parts.size > 3) {
+        val raw = value.trim()
+        val parts = raw.split('.')
+        if (parts.size < 3 || parts.size > 4) {
             RemoteLog.line(ctx, "x-wake 格式不对")
             return
         }
@@ -29,23 +31,23 @@ object WakeHandler {
             return
         }
         if (remain <= 0) return
-        if (parts.size == 3) {
-            val dev = parts[2]
-            val mine = DeviceId.get(ctx)
-            if (dev.isNotEmpty() && !dev.equals(mine, ignoreCase = true)) {
-                RemoteLog.line(ctx, "x-wake 非本机设备，忽略")
-                return
-            }
-        }
-        if (isDone(ctx, room)) {
+        val dev = parts[2]
+        val mine = DeviceId.get(ctx)
+        if (dev.isNotEmpty() && !dev.equals(mine, ignoreCase = true)) {
+            RemoteLog.line(ctx, "x-wake 非本机设备，忽略")
             return
         }
-        // 仅在 RemoteWake 真正接手后再 markDone，避免单飞丢弃导致永远不再试
-        val accepted = RemoteWake.run(ctx, room, "x-wake")
+        var q = -1
+        if (parts.size == 4) {
+            val seg = parts[3].trim()
+            if (seg == "0" || seg == "1" || seg == "2") q = seg.toInt()
+        }
+        if (isDone(ctx, room)) return
+        val accepted = RemoteWake.run(ctx, room, "x-wake", q)
         if (accepted) {
             markDone(ctx, room)
             val t = System.currentTimeMillis()
-            RemoteLog.line(ctx, "x-wake 接受 room=${room.take(8)}… remain=${remain}s t=$t")
+            RemoteLog.line(ctx, "x-wake 接受 room=${room.take(8)}… remain=${remain}s q=$q t=$t")
             Logx.add("PollService 读到有效 x-wake 的时间 t=$t")
         } else {
             RemoteLog.line(ctx, "单飞中，本次未记录，下次轮询再试")

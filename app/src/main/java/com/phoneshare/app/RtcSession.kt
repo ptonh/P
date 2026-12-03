@@ -42,6 +42,8 @@ class RtcSession(
     private val ctx: Context,
     private val cfg: Cfg,
     private val projData: Intent,
+    private val stopWhenPeerLeft: Boolean = false,
+    private val onViewer: ((Boolean) -> Unit)? = null,
     private val onFinished: (String) -> Unit
 ) {
     companion object {
@@ -120,6 +122,11 @@ class RtcSession(
                 val r = runSession()
                 if (r != "peer-left") {
                     reason = r
+                    break
+                }
+                if (stopWhenPeerLeft) {
+                    reason = "唤醒发起的共享：观看端离开，已停止"
+                    Logx.add(reason)
                     break
                 }
                 if (!closed) {
@@ -584,29 +591,48 @@ class RtcSession(
             var lastSizeChk = 0L
             var errCount = 0
             var everConnected = false
+            val waitStart = System.currentTimeMillis()
+            var viewerNotified = false
 
             while (!closed) {
                 val now = System.currentTimeMillis()
 
+                // 唤醒共享：房间建好 3 分钟无人连上则停
+                if (stopWhenPeerLeft && !everConnected && now - waitStart > 180_000L) {
+                    Logx.add("唤醒发起的共享：3分钟无观看端，已停止")
+                    return "wake-timeout"
+                }
+
                 if (st.peerBye) {
                     Logx.add("网页端已挂断")
+                    try { onViewer?.invoke(false) } catch (_: Throwable) {}
                     return "peer-left"
                 }
                 if (st.peerAway) {
                     Logx.add("网页端正在刷新或关闭")
+                    try { onViewer?.invoke(false) } catch (_: Throwable) {}
                     return "peer-left"
                 }
-                if (st.iceState == "CONNECTED" || st.iceState == "COMPLETED") everConnected = true
+                if (st.iceState == "CONNECTED" || st.iceState == "COMPLETED" || st.dcOpen) {
+                    if (!everConnected) everConnected = true
+                    if (!viewerNotified) {
+                        viewerNotified = true
+                        try { onViewer?.invoke(true) } catch (_: Throwable) {}
+                    }
+                }
                 if (st.iceState == "FAILED") {
-                    Logx.add("连接失败（ICE failed），重新等待")
+                    Logx.add(if (stopWhenPeerLeft) "唤醒发起的共享：ICE failed，已停止" else "连接失败（ICE failed），重新等待")
+                    try { onViewer?.invoke(false) } catch (_: Throwable) {}
                     return "peer-left"
                 }
                 if (st.disconnectedAt > 0 && now - st.disconnectedAt > 30000) {
-                    Logx.add("连接中断超过 30 秒，重新等待")
+                    Logx.add(if (stopWhenPeerLeft) "唤醒发起的共享：连接中断超过30秒，已停止" else "连接中断超过 30 秒，重新等待")
+                    try { onViewer?.invoke(false) } catch (_: Throwable) {}
                     return "peer-left"
                 }
                 if (st.dcOpen && now - st.lastRx > 20000) {
-                    Logx.add("网页端 20 秒没有响应，重新等待")
+                    Logx.add(if (stopWhenPeerLeft) "唤醒发起的共享：网页20秒无响应，已停止" else "网页端 20 秒没有响应，重新等待")
+                    try { onViewer?.invoke(false) } catch (_: Throwable) {}
                     return "peer-left"
                 }
 

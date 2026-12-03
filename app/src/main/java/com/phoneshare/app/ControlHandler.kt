@@ -69,8 +69,7 @@ object ControlHandler {
     /** 每次从 prefs 读，不缓存。 */
     fun isControlAllowed(): Boolean {
         val c = appCtx ?: return false
-        return c.getSharedPreferences(DeviceReg.PREFS, Context.MODE_PRIVATE)
-            .getBoolean(DeviceReg.KEY_ALLOW_CONTROL, false)
+        return DeviceReg.isControlAllowed(c)
     }
 
     /** 总开关被关掉时调用：立刻撤销授权。 */

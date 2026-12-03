@@ -41,12 +41,14 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var tvStatus: TextView
     private var autoMode = false
+    /** 唤醒指定的清晰度档位，-1 表示用手机保存的 */
+    private var pendingWakeQ = -1
     private val stateListener: (String) -> Unit = { _ -> runOnUiThread { updateStatus() } }
 
     // 清晰度：短边像素（0 = 原始）、码率上限 kbps
     private val qualityNames = listOf("720p（省流，推荐）", "1080p", "原始分辨率")
     private val qualityShort = listOf(720, 1080, 0)
-    private val qualityKbps = listOf(2500, 5000, 8000)
+    private val qualityKbps = listOf(2500, 5000, 30000)
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -146,7 +148,7 @@ class MainActivity : Activity() {
 
         val cbControl = CheckBox(this)
         cbControl.text = "允许被控制（关着时任何人不能控制，含管理员与配对码）"
-        cbControl.isChecked = appPrefs.getBoolean(DeviceReg.KEY_ALLOW_CONTROL, false)
+        cbControl.isChecked = appPrefs.getBoolean(DeviceReg.KEY_ALLOW_CONTROL, DeviceReg.DEFAULT_ON)
         cbControl.setOnCheckedChangeListener { _, on ->
             appPrefs.edit().putBoolean(DeviceReg.KEY_ALLOW_CONTROL, on).apply()
             if (!on) ControlHandler.onControlSwitchOff()
@@ -156,7 +158,7 @@ class MainActivity : Activity() {
 
         val cbWake = CheckBox(this)
         cbWake.text = "允许被远程唤醒"
-        cbWake.isChecked = appPrefs.getBoolean(DeviceReg.KEY_ALLOW_WAKE, false)
+        cbWake.isChecked = appPrefs.getBoolean(DeviceReg.KEY_ALLOW_WAKE, DeviceReg.DEFAULT_ON)
         root.addView(cbWake)
 
         val etDevName = field("设备名（唤醒列表显示，最长30字）", false)
@@ -232,19 +234,22 @@ class MainActivity : Activity() {
         if (intent != null) handleWakeIntent(intent)
     }
 
-    /** 远程唤醒：extras wake_room + auto=true */
+    /** 远程唤醒：extras wake_room + auto=true + 可选 wake_q */
     private fun handleWakeIntent(intent: Intent) {
         val auto = intent.getBooleanExtra("auto", false)
         val room = intent.getStringExtra("wake_room") ?: ""
+        val wq = intent.getIntExtra("wake_q", -1)
         // 立刻清掉，避免从最近任务重开或旋转时再次自动共享
-        if (auto || room.isNotEmpty()) {
+        if (auto || room.isNotEmpty() || intent.hasExtra("wake_q")) {
             intent.removeExtra("auto")
             intent.removeExtra("wake_room")
+            intent.removeExtra("wake_q")
             setIntent(intent)
         }
         if (!auto || room.isEmpty()) return
         autoMode = true
-        RemoteLog.line(this, "MainActivity auto room=${room.take(8)}…")
+        pendingWakeQ = if (wq in 0..2) wq else -1
+        RemoteLog.line(this, "MainActivity auto room=${room.take(10)}…")
         // 读已存 cfg；为空时回退 app_prefs.video_url
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
         var url = prefs.getString("url", "") ?: ""
@@ -284,9 +289,13 @@ class MainActivity : Activity() {
         etUrl.setText(url)
         etAuth.setText(prefs.getString("auth", "") ?: "")
         etRoom.setText(room)
-        val q = prefs.getInt("quality", 0).coerceIn(0, qualityNames.size - 1)
-        spQuality.setSelection(q)
-        // 与 onStartClicked 同一条逻辑，但不弹权限框
+        // 档位：唤醒指定优先，否则用手机保存的；不写回 cfg.quality
+        val savedQ = prefs.getInt("quality", 0).coerceIn(0, qualityNames.size - 1)
+        val q = if (pendingWakeQ in 0..2) pendingWakeQ else savedQ
+        // 界面下拉框仍显示手机保存的，避免把唤醒档位存下来
+        spQuality.setSelection(savedQ)
+        val src = if (pendingWakeQ in 0..2) "唤醒指定" else "手机保存"
+        RemoteLog.line(this, "清晰度=${qualityNames[q]} 来源=$src")
         val raw = url.trim()
         val uri = Uri.parse(if (raw.startsWith("http")) raw else "https://$raw")
         val host = uri.authority
@@ -305,12 +314,14 @@ class MainActivity : Activity() {
             }
         }
         pendingRoom = room
+        // 保存 url/auth/room，但不改 quality
         prefs.edit()
             .putString("url", raw)
             .putString("auth", pendingAuth)
             .putString("room", pendingRoom)
-            .putInt("quality", q)
             .apply()
+        // 记下本次实际档位供 onActivityResult 使用
+        pendingWakeQ = q
         launchCapture()
     }
 
@@ -435,7 +446,11 @@ class MainActivity : Activity() {
             Logx.add("已取消屏幕共享授权")
             return
         }
-        val q = spQuality.selectedItemPosition.coerceIn(0, qualityNames.size - 1)
+        val q = if (autoMode && pendingWakeQ in 0..2) {
+            pendingWakeQ
+        } else {
+            spQuality.selectedItemPosition.coerceIn(0, qualityNames.size - 1)
+        }
         val svc = Intent(this, ShareService::class.java)
             .setAction(ShareService.ACTION_START)
             .putExtra("data", data)
@@ -444,7 +459,10 @@ class MainActivity : Activity() {
             .putExtra("room", pendingRoom)
             .putExtra("short", qualityShort[q])
             .putExtra("kbps", qualityKbps[q])
-        Logx.add("开始共享：房间「" + pendingRoom + "」，清晰度 " + qualityNames[q])
+            .putExtra("wake", autoMode)
+        Logx.add("开始共享：房间「" + pendingRoom + "」，清晰度 " + qualityNames[q] + if (autoMode) "（唤醒）" else "")
+        autoMode = false
+        pendingWakeQ = -1
         startForegroundService(svc)
     }
 }

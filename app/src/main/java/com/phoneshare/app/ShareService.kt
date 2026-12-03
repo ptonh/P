@@ -54,7 +54,9 @@ class ShareService : Service() {
 
     private var session: RtcSession? = null
     private var nativeMode = false
+    private var startedByWake = false
     private var wakeLock: PowerManager.WakeLock? = null
+    private var screenWakeLock: PowerManager.WakeLock? = null
     private val handler = Handler(Looper.getMainLooper())
 
     private val stateListener: (String) -> Unit = { st ->
@@ -95,6 +97,7 @@ class ShareService : Service() {
                 try { NativeShare.stop("user", notifyService = false) } catch (_: Throwable) {}
                 try { wakeLock?.release() } catch (_: Throwable) {}
                 wakeLock = null
+                releaseScreenWake("native停止")
                 stopForegroundCompat()
                 stopSelf()
             } else {
@@ -156,15 +159,31 @@ class ShareService : Service() {
             maxKbps = intent.getIntExtra("kbps", 2500)
         )
         running = true
+        startedByWake = intent.getBooleanExtra("wake", false)
         currentRoom = cfg.room
-        val s = RtcSession(applicationContext, cfg, data) { reason ->
+        // 唤醒发起的共享：一开始就拿屏幕锁，避免等人加入时熄屏被系统停采集
+        if (startedByWake) {
+            acquireScreenWake("唤醒共享开始")
+        }
+        val s = RtcSession(
+            applicationContext, cfg, data,
+            stopWhenPeerLeft = startedByWake,
+            onViewer = { present ->
+                handler.post {
+                    if (present) acquireScreenWake("观看端已连接")
+                    else releaseScreenWake("观看端离开")
+                }
+            }
+        ) { reason ->
             Logx.add("共享结束：" + reason)
             handler.post {
                 running = false
                 currentRoom = ""
+                startedByWake = false
                 session = null
                 try { wakeLock?.release() } catch (_: Throwable) {}
                 wakeLock = null
+                releaseScreenWake("共享结束")
                 stopForegroundCompat()
                 stopSelf()
             }
@@ -200,8 +219,11 @@ class ShareService : Service() {
         session?.stop("服务被关闭")
         running = false
         currentRoom = ""
+        startedByWake = false
         nativeMode = false
         try { wakeLock?.release() } catch (_: Throwable) {}
+        wakeLock = null
+        releaseScreenWake("服务销毁")
         super.onDestroy()
     }
 
@@ -212,6 +234,30 @@ class ShareService : Service() {
             val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phoneshare:share")
             wl.acquire(6 * 60 * 60 * 1000L)
             wakeLock = wl
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun acquireScreenWake(why: String) {
+        if (screenWakeLock?.isHeld == true) return
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "phoneshare:screen")
+            wl.setReferenceCounted(false)
+            wl.acquire(6 * 60 * 60 * 1000L)
+            screenWakeLock = wl
+            Logx.add("屏幕锁获取：$why")
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseScreenWake(why: String) {
+        val wl = screenWakeLock ?: return
+        screenWakeLock = null
+        try {
+            if (wl.isHeld) wl.release()
+            Logx.add("屏幕锁释放：$why")
         } catch (_: Throwable) {
         }
     }
