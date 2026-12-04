@@ -103,10 +103,23 @@ object RemoteWake {
                     it.pkg == "com.android.systemui" && it.id.contains("screen_share_permission_dialog")
                 }
                 if (hasDialog) {
+                    // 点之前：记录弹窗相关节点文字
+                    RemoteLog.line(ctx, "弹窗节点 " + dialogNodeSummary())
                     val ok = svc.clickByIdSystemUi("button1")
                     RemoteLog.line(ctx, "点button1=$ok")
                     if (ok) {
                         clicked = true
+                        // 点之后 2 秒再看弹窗是否还在
+                        sleep(2_000)
+                        svc.dumpWindows("remote-cap-after", writeIfUnchanged = true)
+                        val still = TrialLog.snaps.any {
+                            it.pkg == "com.android.systemui" && it.id.contains("screen_share_permission_dialog")
+                        }
+                        if (still) {
+                            RemoteLog.line(ctx, "点后弹窗仍在 " + dialogNodeSummary())
+                        } else {
+                            RemoteLog.line(ctx, "点后弹窗已消失")
+                        }
                         break
                     }
                 }
@@ -134,7 +147,39 @@ object RemoteWake {
         if (ShareService.running) {
             report(ctx, 6, "共享已起但房间可能不同")
         } else {
-            report(ctx, 6, "ShareService未启动")
+            report(ctx, 6, "ShareService未启动 fg=" + foregroundPkg(ctx))
+        }
+    }
+
+    /** 从最近一次 dump 的 snaps 汇总 button1/button2/标题文字。 */
+    private fun dialogNodeSummary(): String {
+        val parts = ArrayList<String>()
+        for (s in TrialLog.snaps) {
+            if (s.pkg != "com.android.systemui") continue
+            val id = s.id
+            val interesting = id.contains("button1") || id.contains("button2") ||
+                id.contains("title") || id.contains("screen_share") ||
+                s.text.isNotEmpty() && s.clickable
+            if (!interesting) continue
+            val label = when {
+                id.contains("button1") -> "button1"
+                id.contains("button2") -> "button2"
+                id.contains("title") -> "title"
+                else -> id.substringAfterLast('/').ifEmpty { "node" }
+            }
+            val txt = s.text.ifEmpty { s.desc }.ifEmpty { "?" }
+            parts.add("$label=\"$txt\"")
+        }
+        return if (parts.isEmpty()) "(无文字节点)" else parts.distinct().take(8).joinToString(" ")
+    }
+
+    /** 用无障碍当前窗口包名；getRunningTasks 在 Android 5+ 只能看到本应用。 */
+    private fun foregroundPkg(@Suppress("UNUSED_PARAMETER") ctx: Context): String {
+        return try {
+            val pkg = ControlService.instance?.rootInActiveWindow?.packageName?.toString()
+            if (pkg.isNullOrBlank()) "未知" else pkg
+        } catch (_: Throwable) {
+            "未知"
         }
     }
 

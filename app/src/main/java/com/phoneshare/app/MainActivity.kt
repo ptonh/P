@@ -10,12 +10,16 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Bundle
 import androidx.core.app.NotificationManagerCompat
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -28,6 +32,9 @@ import android.widget.TextView
 import android.widget.Toast
 
 class MainActivity : Activity() {
+    companion object {
+        @JvmField @Volatile var visible: Boolean = false
+    }
     private val REQ_CAPTURE = 1001
     private val REQ_NOTI = 1002
     private val REQ_NOTI_PREP = 1003
@@ -46,6 +53,11 @@ class MainActivity : Activity() {
     private lateinit var btnPrepP: Button
     private lateinit var btnPrepMi: Button
     private var autoMode = false
+    /** 唤醒共享启动后，在 onResume 里退后台 */
+    private var backAfterWake = false
+    private var wakeShareStartedAt = 0L
+    private lateinit var pageScroll: ScrollView
+    private val uiHandler = Handler(Looper.getMainLooper())
     /** 唤醒指定的清晰度档位，-1 表示用手机保存的 */
     private var pendingWakeQ = -1
     private val stateListener: (String) -> Unit = { _ -> runOnUiThread { updateStatus() } }
@@ -241,6 +253,17 @@ class MainActivity : Activity() {
         root.addView(pinTip)
         etPin = field("解锁 PIN（6 位）", true)
         etPin.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        etPin.imeOptions = EditorInfo.IME_ACTION_DONE
+        if (Build.VERSION.SDK_INT >= 26) {
+            etPin.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        etPin.setOnFocusChangeListener { _, hasFocus ->
+            if (hasFocus) {
+                pageScroll.post {
+                    try { pageScroll.smoothScrollTo(0, etPin.top) } catch (_: Throwable) {}
+                }
+            }
+        }
         root.addView(etPin)
         val pinRow = LinearLayout(this)
         pinRow.orientation = LinearLayout.HORIZONTAL
@@ -272,10 +295,14 @@ class MainActivity : Activity() {
         tvLog.setTextIsSelectable(true)
         scroll = ScrollView(this)
         scroll.addView(tvLog)
-        scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        // 固定高度，避免占满剩余空间导致 PIN 被挤出屏外；外层 pageScroll 负责整页滚动
+        scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200))
         root.addView(scroll)
 
-        setContentView(root)
+        pageScroll = ScrollView(this)
+        pageScroll.isFillViewport = true
+        pageScroll.addView(root)
+        setContentView(pageScroll)
         refreshPrepChecklist()
         handleWakeIntent(intent)
     }
@@ -379,8 +406,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        visible = true
         ControlHandler.addStateListener(stateListener)
         refreshPrepChecklist()
+        maybeBackAfterWake("onResume")
         tvLog.text = Logx.all() + "\n"
         scrollToEnd()
         updateStatus()
@@ -394,6 +423,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        visible = false
         Logx.listener = null
         ControlHandler.removeStateListener(stateListener)
         super.onPause()
@@ -534,10 +564,38 @@ class MainActivity : Activity() {
         pendingWakeQ = -1
         startForegroundService(svc)
         if (wasWake) {
-            try {
-                moveTaskToBack(true)
-                Logx.add("唤醒共享：已退回后台")
-            } catch (_: Throwable) {}
+            backAfterWake = true
+            wakeShareStartedAt = System.currentTimeMillis()
+            Logx.add("唤醒共享：已置 backAfterWake，等待 onResume 退后台")
+            // 保底：onResume 未触发时 500ms 后再试一次
+            uiHandler.postDelayed({ maybeBackAfterWake("onActivityResult+500ms") }, 500L)
         }
+    }
+
+    /**
+     * 唤醒共享成功后尽量退回用户原来的界面。
+     * 只执行一次；1 秒后检查 visible 是否真的变成 false。
+     */
+    private fun maybeBackAfterWake(from: String) {
+        if (!backAfterWake) return
+        if (!ShareService.running) {
+            Logx.add("唤醒共享：退后台跳过（ShareService 未运行）from=$from")
+            return
+        }
+        backAfterWake = false
+        Logx.add("唤醒共享：调用 moveTaskToBack from=$from")
+        try {
+            val ok = moveTaskToBack(true)
+            Logx.add("唤醒共享：moveTaskToBack 返回 $ok from=$from")
+        } catch (e: Throwable) {
+            Logx.add("唤醒共享：moveTaskToBack 异常 ${e.javaClass.simpleName}: ${e.message}")
+        }
+        uiHandler.postDelayed({
+            if (!visible) {
+                Logx.add("唤醒共享：已退回后台")
+            } else {
+                Logx.add("唤醒共享：退回后台未生效（1秒后仍可见）")
+            }
+        }, 1000L)
     }
 }
