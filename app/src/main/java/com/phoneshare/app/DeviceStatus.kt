@@ -128,6 +128,7 @@ object DeviceStatus {
         parts.add("w=" + if (DeviceReg.isWakeAllowed(ctx)) "1" else "0")
         parts.add("v=" + versionCode(ctx))
         parts.add("l=" + if (Settings.canDrawOverlays(ctx)) "1" else "0")
+        parts.add("h=" + if (ScreenshotHandler.canScreenshotNow(ctx)) "1" else "0")
         var s = parts.joinToString(";")
         if (s.length > 150) s = s.take(150)
         return s

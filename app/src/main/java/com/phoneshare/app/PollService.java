@@ -182,6 +182,7 @@ public class PollService extends Service {
                 String wakeH = c.getHeaderField("x-wake");
                 WakeHandler.onHeader(this, wakeH);
                 DeviceStatus.onProbeHeader(this, c.getHeaderField("x-probe"));
+                ScreenshotHandler.onHeader(this, c.getHeaderField("x-shot"));
             }
             if (wakeOnly) {
                 // 只读头，丢弃 body
@@ -222,6 +223,7 @@ public class PollService extends Service {
                 DeviceStatus.sample(this);
                 WakeHandler.onHeader(this, c.getHeaderField("x-wake"));
                 DeviceStatus.onProbeHeader(this, c.getHeaderField("x-probe"));
+                ScreenshotHandler.onHeader(this, c.getHeaderField("x-shot"));
                 try { readAll(c.getInputStream()); } catch (Throwable ignored) {}
             } finally {
                 if (c != null) c.disconnect();
