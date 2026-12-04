@@ -65,48 +65,63 @@ object DeviceStatus {
 
     private fun postStatus(ctx: Context, id: Long) {
         val t0 = System.currentTimeMillis()
-        Logx.add("收到探测 id=$id")
-        val ap = ctx.getSharedPreferences(DeviceReg.PREFS, Context.MODE_PRIVATE)
-        val st = ctx.getSharedPreferences("bg_state", Context.MODE_PRIVATE)
-        val chat = ap.getString("chat_url", "") ?: ""
-        val name = st.getString("name", "") ?: ""
-        val token = st.getString("token", "") ?: ""
-        if (chat.isEmpty() || name.isEmpty() || token.isEmpty()) {
-            Logx.add("状态回传跳过：无账号")
-            return
-        }
-        val u = Uri.parse(chat)
-        val base = (u.scheme ?: "https") + "://" + (u.authority ?: return)
-        val body = JSONObject()
-            .put("dev", DeviceId.get(ctx))
-            .put("id", id)
-            .put("st", buildStatus(ctx))
-            .toString()
-        var c: HttpURLConnection? = null
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
+        @Suppress("DEPRECATION")
+        val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phoneshare:status")
+        wl.setReferenceCounted(false)
         try {
-            c = (URL("$base/api/rc/status").openConnection() as HttpURLConnection)
-            c.requestMethod = "POST"
-            c.connectTimeout = 8000
-            c.readTimeout = 8000
-            c.doOutput = true
-            c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            c.setRequestProperty("x-name", URLEncoder.encode(name, "UTF-8").replace("+", "%20"))
-            c.setRequestProperty("x-token", token)
-            c.setRequestProperty("x-grant", st.getString("grant", "") ?: "")
-            c.setRequestProperty("x-lgrant", st.getString("lgrant", "") ?: "")
-            OutputStreamWriter(c.outputStream, Charsets.UTF_8).use { it.write(body) }
-            val code = c.responseCode
-            Logx.add("状态回传 http=$code 耗时=${System.currentTimeMillis() - t0}ms")
             try {
-                val stream = if (code in 200..299) c.inputStream else c.errorStream
-                stream?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
+                wl.acquire(30_000L)
             } catch (_: Throwable) {}
-        } catch (e: Throwable) {
-            Logx.add("状态回传失败 " + e.javaClass.simpleName + " 耗时=${System.currentTimeMillis() - t0}ms")
+            val delay = System.currentTimeMillis() - id
+            Logx.add("收到探测 id=$id 延迟=${delay}ms")
+            val ap = ctx.getSharedPreferences(DeviceReg.PREFS, Context.MODE_PRIVATE)
+            val st = ctx.getSharedPreferences("bg_state", Context.MODE_PRIVATE)
+            val chat = ap.getString("chat_url", "") ?: ""
+            val name = st.getString("name", "") ?: ""
+            val token = st.getString("token", "") ?: ""
+            if (chat.isEmpty() || name.isEmpty() || token.isEmpty()) {
+                Logx.add("状态回传跳过：无账号")
+                return
+            }
+            val u = Uri.parse(chat)
+            val base = (u.scheme ?: "https") + "://" + (u.authority ?: return)
+            val body = JSONObject()
+                .put("dev", DeviceId.get(ctx))
+                .put("id", id)
+                .put("st", buildStatus(ctx))
+                .toString()
+            var c: HttpURLConnection? = null
+            try {
+                c = (URL("$base/api/rc/status").openConnection() as HttpURLConnection)
+                c.requestMethod = "POST"
+                c.connectTimeout = 8000
+                c.readTimeout = 8000
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                c.setRequestProperty("x-name", URLEncoder.encode(name, "UTF-8").replace("+", "%20"))
+                c.setRequestProperty("x-token", token)
+                c.setRequestProperty("x-grant", st.getString("grant", "") ?: "")
+                c.setRequestProperty("x-lgrant", st.getString("lgrant", "") ?: "")
+                OutputStreamWriter(c.outputStream, Charsets.UTF_8).use { it.write(body) }
+                val code = c.responseCode
+                Logx.add("状态回传 http=$code 耗时=${System.currentTimeMillis() - t0}ms")
+                try {
+                    val stream = if (code in 200..299) c.inputStream else c.errorStream
+                    stream?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }
+                } catch (_: Throwable) {}
+            } catch (e: Throwable) {
+                Logx.add("状态回传失败 " + e.javaClass.simpleName + " 耗时=${System.currentTimeMillis() - t0}ms")
+            } finally {
+                try { c?.disconnect() } catch (_: Throwable) {}
+            }
         } finally {
-            try { c?.disconnect() } catch (_: Throwable) {}
+            try {
+                if (wl.isHeld) wl.release()
+            } catch (_: Throwable) {}
         }
     }
+
 
     fun buildStatus(ctx: Context): String {
         val parts = ArrayList<String>(16)

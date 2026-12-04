@@ -46,39 +46,56 @@ object ScreenshotHandler {
     }
 
     private fun handle(ctx: Context, id: Long) {
-        Logx.add("收到截图请求 id=$id")
-        if (!DeviceReg.isControlAllowed(ctx)) {
-            fail(ctx, id, "deny"); return
-        }
-        if (Build.VERSION.SDK_INT < 30) {
-            fail(ctx, id, "api"); return
-        }
         val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val interactive = try { pm.isInteractive } catch (_: Throwable) { false }
-        if (!interactive) {
-            fail(ctx, id, "off"); return
-        }
-        val svc = ControlService.instance
-        if (svc == null || !canTakeScreenshot(svc)) {
-            fail(ctx, id, "cap"); return
-        }
-
-        val result = takeShot(svc)
-        when {
-            result.err != null -> {
-                fail(ctx, id, result.err); return
-            }
-            result.bmp == null -> {
-                fail(ctx, id, "fail"); return
-            }
-        }
-        val bmp = result.bmp!!
+        @Suppress("DEPRECATION")
+        val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phoneshare:shot")
+        wl.setReferenceCounted(false)
         try {
-            uploadWithRetry(ctx, id, bmp)
+            try {
+                wl.acquire(60_000L)
+                Logx.add("截图唤醒锁：已持有")
+            } catch (_: Throwable) {}
+            Logx.add("收到截图请求 id=$id")
+            if (!DeviceReg.isControlAllowed(ctx)) {
+                fail(ctx, id, "deny"); return
+            }
+            if (Build.VERSION.SDK_INT < 30) {
+                fail(ctx, id, "api"); return
+            }
+            val interactive = try { pm.isInteractive } catch (_: Throwable) { false }
+            if (!interactive) {
+                fail(ctx, id, "off"); return
+            }
+            val svc = ControlService.instance
+            if (svc == null || !canTakeScreenshot(svc)) {
+                fail(ctx, id, "cap"); return
+            }
+
+            val result = takeShot(svc)
+            when {
+                result.err != null -> {
+                    fail(ctx, id, result.err); return
+                }
+                result.bmp == null -> {
+                    fail(ctx, id, "fail"); return
+                }
+            }
+            val bmp = result.bmp!!
+            try {
+                uploadWithRetry(ctx, id, bmp)
+            } finally {
+                try { bmp.recycle() } catch (_: Throwable) {}
+            }
         } finally {
-            try { bmp.recycle() } catch (_: Throwable) {}
+            try {
+                if (wl.isHeld) {
+                    wl.release()
+                    Logx.add("截图唤醒锁：已释放")
+                }
+            } catch (_: Throwable) {}
         }
     }
+
 
     private fun canTakeScreenshot(svc: AccessibilityService): Boolean {
         return try {
