@@ -136,9 +136,14 @@ object DeviceReg {
         }
     }
 
-    private fun registerSync(ctx: Context, off: Boolean, force: Boolean) {
+    /** 同步撤销登记（在清令牌之前调用）。成功会清空 lastRegName/lastTriedName。返回 http 码，无账号返回 -1。 */
+    fun unregisterNow(ctx: Context): Int {
+        return registerSync(ctx.applicationContext, off = true, force = true)
+    }
+
+    private fun registerSync(ctx: Context, off: Boolean, force: Boolean): Int {
         val now = System.currentTimeMillis()
-        if (!force && !off && now < nextRetryAt) return
+        if (!force && !off && now < nextRetryAt) return -2
 
         val ap = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val st = ctx.getSharedPreferences("bg_state", Context.MODE_PRIVATE)
@@ -147,10 +152,10 @@ object DeviceReg {
         val token = st.getString("token", "") ?: ""
         if (chat.isEmpty() || name.isEmpty() || token.isEmpty()) {
             // 无账号：不算失败，不退避
-            return
+            return -1
         }
         val u = Uri.parse(chat)
-        val base = (u.scheme ?: "https") + "://" + (u.authority ?: return)
+        val base = (u.scheme ?: "https") + "://" + (u.authority ?: return -1)
         val body = JSONObject()
             .put("dev", DeviceId.get(ctx))
             .put("name", deviceName(ctx))
@@ -193,11 +198,13 @@ object DeviceReg {
                 val mins = ((nextRetryAt - System.currentTimeMillis()).coerceAtLeast(0) + 59_999) / 60_000
                 Logx.add("设备登记失败 http=$code 下次 ${mins} 分钟后")
             }
+            return code
         } catch (e: Throwable) {
             if (!off) lastTriedName = name
             scheduleBackoff(0, "")
             val mins = ((nextRetryAt - System.currentTimeMillis()).coerceAtLeast(0) + 59_999) / 60_000
             Logx.add("设备登记失败 http=0 下次 ${mins} 分钟后")
+            return 0
         } finally {
             try { c?.disconnect() } catch (_: Throwable) {}
         }

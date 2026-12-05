@@ -1,0 +1,3 @@
+*.keystore
+app/phoneshare.keystore
+local.properties

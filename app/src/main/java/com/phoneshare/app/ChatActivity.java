@@ -22,6 +22,7 @@ import android.view.MotionEvent;
 import android.widget.ScrollView;
 import java.text.SimpleDateFormat;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.util.Date;
 import android.content.DialogInterface;
 import android.content.Intent;
@@ -188,6 +189,8 @@ public class ChatActivity extends Activity {
     private volatile boolean resumed = false;
     /** 软件是否在前台可见（后台查询服务据此决定要不要查） */
     static volatile boolean visible = false;
+    /** 远程退出登录时取当前实例通知网页 */
+    static WeakReference<ChatActivity> current;
 
     // 等待用户授权的摄像头/麦克风请求
     private PermissionRequest pendingMedia;
@@ -240,6 +243,7 @@ public class ChatActivity extends Activity {
         setContentView(root);
 
         setupWebView();
+        current = new WeakReference<ChatActivity>(this);
 
         boolean fromSettings = ACTION_SETTINGS.equals(getIntent().getAction());
         try {
@@ -325,6 +329,7 @@ public class ChatActivity extends Activity {
             refreshPermButtons();
         }
         openPendingPerm();
+        applyPendingWebLogout();
     }
 
     @Override
@@ -371,8 +376,29 @@ public class ChatActivity extends Activity {
         else moveTaskToBack(true);
     }
 
+    /** 供 RemoteLogout 在主线程调用 */
+    void runHostLogoutJs() {
+        if (webView == null) return;
+        webView.evaluateJavascript(
+                "try{window.hostLogout&&window.hostLogout()}catch(e){}",
+                null);
+    }
+
+    private void applyPendingWebLogout() {
+        try {
+            if (prefs == null) prefs = getSharedPreferences("app_prefs", MODE_PRIVATE);
+            if (!prefs.getBoolean("pending_web_logout", false)) return;
+            prefs.edit().putBoolean("pending_web_logout", false).apply();
+            runHostLogoutJs();
+            Logx.INSTANCE.add("退出登录：已通知网页（pending）");
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void onDestroy() {
+        if (current != null && current.get() == this) {
+            current = null;
+        }
         if (isFinishing()) {
             try {
                 if (NativeShare.INSTANCE.isCapturing()) {
@@ -997,6 +1023,7 @@ public class ChatActivity extends Activity {
             runJs(NOTIFY_JS);
             runJs(PROBE_JS);
             runJs(SHIM_JS);
+            applyPendingWebLogout();
         }
 
         @Override

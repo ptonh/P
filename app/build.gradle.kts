@@ -11,8 +11,8 @@ android {
         applicationId = "com.phoneshare.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 32
-        versionName = "0.5-status-ui2-shot3"
+        versionCode = 36
+        versionName = "0.5-status-ui2-sign1-logout-pdiag2"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -25,6 +25,39 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    // 固定签名：CI 通过环境变量提供密钥；本地无环境变量时回退 debug，避免本地构建失败
+    signingConfigs {
+        create("phoneshare") {
+            val ksPath = System.getenv("KEYSTORE_FILE") ?: "${rootProject.projectDir}/app/phoneshare.keystore"
+            val ksFile = file(ksPath)
+            val storePass = System.getenv("KEYSTORE_PASSWORD")
+            val alias = System.getenv("KEY_ALIAS")
+            val keyPass = System.getenv("KEY_PASSWORD")
+            if (ksFile.isFile && !storePass.isNullOrBlank() && !alias.isNullOrBlank() && !keyPass.isNullOrBlank()) {
+                storeFile = ksFile
+                storePassword = storePass
+                keyAlias = alias
+                keyPassword = keyPass
+            }
+        }
+    }
+    buildTypes {
+        getByName("debug") {
+            val ps = signingConfigs.getByName("phoneshare")
+            if (ps.storeFile != null && ps.storeFile!!.isFile) {
+                signingConfig = ps
+            }
+        }
+        getByName("release") {
+            val ps = signingConfigs.getByName("phoneshare")
+            if (ps.storeFile != null && ps.storeFile!!.isFile) {
+                signingConfig = ps
+            }
+            isMinifyEnabled = false
+        }
+    }
+
 }
 
 dependencies {

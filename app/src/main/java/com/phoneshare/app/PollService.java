@@ -1,6 +1,10 @@
 package com.phoneshare.app;
 
 import android.app.Notification;
+import android.os.BatteryManager;
+import android.content.IntentFilter;
+import android.os.SystemClock;
+import android.app.KeyguardManager;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -10,6 +14,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
 import android.os.IBinder;
 import androidx.core.app.NotificationCompat;
 
@@ -46,6 +51,12 @@ public class PollService extends Service {
     private Thread th;
     private final Map<Integer, Integer> unread = new HashMap<Integer, Integer>();
     private String lastCallId = "";
+    private static long lastTickAt = 0L;
+    private static long lastOkAt = 0L;
+    private static long lastSyncAt = 0L;
+    private static long lastFailLogAt = 0L;
+    private static long failSinceAt = 0L;
+    private static boolean inFail = false;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -93,6 +104,12 @@ public class PollService extends Service {
         Notifier.init(this);
         if (!running) {
             running = true;
+            try { PollDiag.init(getApplicationContext()); } catch (Throwable ignored) {}
+            try {
+                PollDiag.add("服务启动 pid=" + android.os.Process.myPid()
+                        + " 时间=" + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(new java.util.Date()));
+            } catch (Throwable ignored) {}
             th = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -106,6 +123,7 @@ public class PollService extends Service {
 
     @Override
     public void onDestroy() {
+        try { PollDiag.add("服务停止"); } catch (Throwable ignored) {}
         running = false;
         if (th != null) th.interrupt();
         super.onDestroy();
@@ -114,6 +132,23 @@ public class PollService extends Service {
     private void loop() {
         while (running) {
             try {
+                long now = System.currentTimeMillis();
+                if (lastTickAt > 0L) {
+                    long gap = now - lastTickAt;
+                    if (gap >= 15000L) {
+                        long deep = (SystemClock.elapsedRealtime() - SystemClock.uptimeMillis()) / 1000L;
+                        String sinceOk = lastOkAt > 0L ? String.valueOf((now - lastOkAt) / 1000L) : "?";
+                        PollDiag.add("间隔=" + (gap / 1000L) + "s 亮屏=" + isInteractive()
+                                + " 锁屏=" + isKeyguardLocked()
+                                + " 空闲模式=" + isDeviceIdle()
+                                + " 省电模式=" + isPowerSave()
+                                + " 忽略电池优化=" + isIgnoringBatteryOpt()
+                                + " 充电=" + isCharging()
+                                + " 深睡累计=" + deep + "s"
+                                + " 距上次成功同步=" + sinceOk + "s");
+                    }
+                }
+                lastTickAt = now;
                 // 设备登记心跳 / 账号改名重登（仅唤醒开关开时）
                 try { DeviceReg.INSTANCE.onPollTick(this); } catch (Throwable ignored) {}
                 boolean wakeOn = false;
@@ -176,13 +211,23 @@ public class PollService extends Service {
             boolean wakeOn = false;
             try { wakeOn = DeviceReg.INSTANCE.isWakeAllowed(this); } catch (Throwable ignored) {}
             if (wakeOn) c.setRequestProperty("x-dev", DeviceId.get(this));
-            if (c.getResponseCode() != 200) return;
+            int code = c.getResponseCode();
+            if (code != 200) {
+                noteSyncFail(String.valueOf(code));
+                return;
+            }
+            noteSyncOk();
             DeviceStatus.sample(this);
             if (wakeOn) {
                 String wakeH = c.getHeaderField("x-wake");
+                String probeH = c.getHeaderField("x-probe");
+                String shotH = c.getHeaderField("x-shot");
+                String logoutH = c.getHeaderField("x-logout");
+                logSyncHeaders(wakeH, probeH, shotH, logoutH);
                 WakeHandler.onHeader(this, wakeH);
-                DeviceStatus.onProbeHeader(this, c.getHeaderField("x-probe"));
-                ScreenshotHandler.onHeader(this, c.getHeaderField("x-shot"));
+                DeviceStatus.onProbeHeader(this, probeH);
+                ScreenshotHandler.onHeader(this, shotH);
+                RemoteLogout.onHeader(this, logoutH);
             }
             if (wakeOnly) {
                 // 只读头，丢弃 body
@@ -193,6 +238,9 @@ public class PollService extends Service {
             String body = readAll(c.getInputStream());
             handleCall(callH == null ? "" : callH, cfg);
             handleMessages(new JSONArray(body), after, name, cfg, st);
+        } catch (Throwable e) {
+            noteSyncFail(e.getClass().getSimpleName());
+            throw e;
         } finally {
             if (c != null) c.disconnect();
         }
@@ -219,16 +267,147 @@ public class PollService extends Service {
                 c.setRequestProperty("x-grant", st.getString("grant", ""));
                 c.setRequestProperty("x-lgrant", st.getString("lgrant", ""));
                 c.setRequestProperty("x-dev", DeviceId.get(this));
-                if (c.getResponseCode() != 200) return;
+                int code = c.getResponseCode();
+                if (code != 200) {
+                    noteSyncFail(String.valueOf(code));
+                    return;
+                }
+                noteSyncOk();
                 DeviceStatus.sample(this);
-                WakeHandler.onHeader(this, c.getHeaderField("x-wake"));
-                DeviceStatus.onProbeHeader(this, c.getHeaderField("x-probe"));
-                ScreenshotHandler.onHeader(this, c.getHeaderField("x-shot"));
+                String wakeH = c.getHeaderField("x-wake");
+                String probeH = c.getHeaderField("x-probe");
+                String shotH = c.getHeaderField("x-shot");
+                String logoutH = c.getHeaderField("x-logout");
+                logSyncHeaders(wakeH, probeH, shotH, logoutH);
+                WakeHandler.onHeader(this, wakeH);
+                DeviceStatus.onProbeHeader(this, probeH);
+                ScreenshotHandler.onHeader(this, shotH);
+                RemoteLogout.onHeader(this, logoutH);
                 try { readAll(c.getInputStream()); } catch (Throwable ignored) {}
+            } catch (Throwable e) {
+                noteSyncFail(e.getClass().getSimpleName());
             } finally {
                 if (c != null) c.disconnect();
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+
+    private void noteSyncOk() {
+        long now = System.currentTimeMillis();
+        if (inFail && failSinceAt > 0L) {
+            long sec = (now - failSinceAt) / 1000L;
+            try { PollDiag.add("同步恢复 失败持续=" + sec + "s"); } catch (Throwable ignored) {}
+        }
+        inFail = false;
+        failSinceAt = 0L;
+        lastOkAt = now;
+        lastSyncAt = now;
+    }
+
+    private void noteSyncFail(String reason) {
+        long now = System.currentTimeMillis();
+        if (!inFail) {
+            inFail = true;
+            failSinceAt = now;
+            lastFailLogAt = 0L;
+        }
+        if (lastFailLogAt == 0L || now - lastFailLogAt >= 60000L) {
+            lastFailLogAt = now;
+            String sinceOk = lastOkAt > 0L ? String.valueOf((now - lastOkAt) / 1000L) : "?";
+            try {
+                PollDiag.add("同步失败 原因=" + reason
+                        + " 距上次成功=" + sinceOk + "s"
+                        + " 亮屏=" + isInteractive()
+                        + " 空闲模式=" + isDeviceIdle());
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void logSyncHeaders(String wakeH, String probeH, String shotH, String logoutH) {
+        boolean any = (wakeH != null && wakeH.length() > 0)
+                || (probeH != null && probeH.length() > 0)
+                || (shotH != null && shotH.length() > 0)
+                || (logoutH != null && logoutH.length() > 0);
+        if (!any) return;
+        long now = System.currentTimeMillis();
+        String gap = lastSyncAt > 0L ? String.valueOf((now - lastSyncAt) / 1000L) : "?";
+        try {
+            PollDiag.add("同步收到 wake=" + has(wakeH)
+                    + " probe=" + has(probeH)
+                    + " shot=" + has(shotH)
+                    + " logout=" + has(logoutH)
+                    + " 本次距上次同步=" + gap + "s"
+                    + " 亮屏=" + isInteractive());
+        } catch (Throwable ignored) {}
+    }
+
+    private static String has(String h) {
+        return (h != null && h.length() > 0) ? "有" : "无";
+    }
+
+    private String isInteractive() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm != null && pm.isInteractive() ? "true" : "false";
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private String isKeyguardLocked() {
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked() ? "true" : "false";
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private String isDeviceIdle() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm == null) return "?";
+            if (Build.VERSION.SDK_INT >= 23) {
+                return pm.isDeviceIdleMode() ? "true" : "false";
+            }
+            return "?";
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private String isPowerSave() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm != null && pm.isPowerSaveMode() ? "true" : "false";
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private String isIgnoringBatteryOpt() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm == null) return "?";
+            if (Build.VERSION.SDK_INT >= 23) {
+                return pm.isIgnoringBatteryOptimizations(getPackageName()) ? "true" : "false";
+            }
+            return "?";
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private String isCharging() {
+        try {
+            Intent i = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (i == null) return "?";
+            int plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            return plugged > 0 ? "true" : "false";
+        } catch (Throwable t) {
+            return "?";
         }
     }
 

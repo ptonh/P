@@ -131,7 +131,12 @@ class MainActivity : Activity() {
         row.addView(button("停止") { startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP)) })
         row.addView(button("复制日志") {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("log", Logx.all()))
+            val mem = try { Logx.all() } catch (_: Throwable) { "" }
+            val disk = try { PollDiag.tail(300) } catch (_: Throwable) { "" }
+            val text = if (disk.isNotEmpty()) {
+                mem + "\n---- 以下是落盘的轮询诊断（进程重启也不丢）----\n" + disk
+            } else mem
+            cm.setPrimaryClip(ClipData.newPlainText("log", text))
             Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
         })
         root.addView(row)
@@ -297,6 +302,16 @@ class MainActivity : Activity() {
         scroll.addView(tvLog)
         // 固定高度，避免占满剩余空间导致 PIN 被挤出屏外；外层 pageScroll 负责整页滚动
         scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200))
+        // 嵌套滚动：手指在日志区时禁止外层抢事件
+        scroll.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN ->
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            false
+        }
         root.addView(scroll)
 
         pageScroll = ScrollView(this)
