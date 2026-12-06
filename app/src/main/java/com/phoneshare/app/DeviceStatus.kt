@@ -137,6 +137,10 @@ object DeviceStatus {
         parts.add("k=" + if (try { km.isKeyguardLocked } catch (_: Throwable) { false }) "1" else "0")
         parts.add("a=" + if (ControlHandler.serviceEnabled()) "1" else "0")
         parts.add("p=" + if (PinStore.has(ctx)) "1" else "0")
+        try {
+            val fp = PinCrypto.fingerprint(ctx)
+            if (!fp.isNullOrEmpty()) parts.add("f=$fp")
+        } catch (_: Throwable) {}
         parts.add("t=" + if (NotificationManagerCompat.from(ctx).areNotificationsEnabled()) "1" else "0")
         parts.add("o=" + if (try { pm.isIgnoringBatteryOptimizations(ctx.packageName) } catch (_: Throwable) { false }) "1" else "0")
         parts.add("g=" + if (DeviceReg.isControlAllowed(ctx)) "1" else "0")

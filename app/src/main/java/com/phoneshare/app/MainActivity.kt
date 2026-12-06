@@ -228,6 +228,16 @@ class MainActivity : Activity() {
         cbWake.text = "允许被远程唤醒"
         cbWake.isChecked = appPrefs.getBoolean(DeviceReg.KEY_ALLOW_WAKE, DeviceReg.DEFAULT_ON)
         root.addView(cbWake)
+        val tvPinFp = TextView(this)
+        tvPinFp.textSize = 12f
+        try {
+            val fp = PinCrypto.fingerprint(this)
+            tvPinFp.text = if (fp.isNullOrEmpty()) "PIN 加密密钥指纹：未生成"
+            else "PIN 加密密钥指纹：$fp"
+        } catch (_: Throwable) {
+            tvPinFp.text = "PIN 加密密钥指纹：未生成"
+        }
+        root.addView(tvPinFp)
 
         val etDevName = field("设备名（唤醒列表显示，最长30字）", false)
         etDevName.setText(DeviceReg.deviceName(this))
@@ -250,6 +260,34 @@ class MainActivity : Activity() {
                 DeviceReg.setDeviceName(this, etDevName.text?.toString() ?: "")
                 DeviceReg.registerAsync(this, false)
             }
+        }
+
+        val cbLive = CheckBox(this)
+        cbLive.text = "实时连接（实验）"
+        cbLive.isChecked = appPrefs.getBoolean(DeviceReg.KEY_LIVE_HOLD, false)
+        root.addView(cbLive)
+        val tipLive = TextView(this)
+        tipLive.text = "锁屏时可能更快收到唤醒和消息，会稍微多耗一点电；仅在「允许被远程唤醒」开着时生效"
+        tipLive.textSize = 11f
+        root.addView(tipLive)
+        val cbLiveCpu = CheckBox(this)
+        cbLiveCpu.text = "保持 CPU 唤醒（耗电）"
+        cbLiveCpu.isChecked = appPrefs.getBoolean(DeviceReg.KEY_LIVE_CPU, false)
+        root.addView(cbLiveCpu)
+        val tipCpu = TextView(this)
+        tipCpu.text = "灭屏也不让 CPU 深睡，最稳但明显更耗电；只在「实时连接」开着时生效"
+        tipCpu.textSize = 11f
+        root.addView(tipCpu)
+        cbLive.setOnCheckedChangeListener { _, on ->
+            appPrefs.edit().putBoolean(DeviceReg.KEY_LIVE_HOLD, on).apply()
+            Logx.add(if (on) "实时连接：开" else "实时连接：关")
+            if (!on) {
+                // 关实时时 CPU 锁由服务侧释放
+            }
+        }
+        cbLiveCpu.setOnCheckedChangeListener { _, on ->
+            appPrefs.edit().putBoolean(DeviceReg.KEY_LIVE_CPU, on).apply()
+            Logx.add(if (on) "保持CPU唤醒：开" else "保持CPU唤醒：关")
         }
 
         val pinTip = TextView(this)

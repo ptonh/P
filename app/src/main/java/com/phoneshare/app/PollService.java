@@ -57,6 +57,11 @@ public class PollService extends Service {
     private static long lastFailLogAt = 0L;
     private static long failSinceAt = 0L;
     private static boolean inFail = false;
+    /** 服务器是否支持 hold；收到无 x-hold 后置 false，进程内不再带 hold */
+    private static boolean liveServerOk = true;
+    private static long nextSleepMs = POLL_MS;
+    private static int emptyFastCount = 0;
+    private PowerManager.WakeLock holdCpuLock;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -124,6 +129,7 @@ public class PollService extends Service {
     @Override
     public void onDestroy() {
         try { PollDiag.add("服务停止"); } catch (Throwable ignored) {}
+        releaseHoldCpu("服务停止");
         running = false;
         if (th != null) th.interrupt();
         super.onDestroy();
@@ -166,7 +172,16 @@ public class PollService extends Service {
             } catch (Throwable ignored) {
             }
             try {
-                Thread.sleep(POLL_MS);
+                long sleepMs = nextSleepMs > 0L ? nextSleepMs : POLL_MS;
+                // 非实时路径始终 8 秒
+                boolean live = false;
+                try {
+                    live = DeviceReg.INSTANCE.isLiveHold(this)
+                            && DeviceReg.INSTANCE.isWakeAllowed(this)
+                            && liveServerOk;
+                } catch (Throwable ignored) {}
+                if (!live) sleepMs = POLL_MS;
+                Thread.sleep(sleepMs);
             } catch (InterruptedException e) {
                 break;
             }
@@ -199,51 +214,170 @@ public class PollService extends Service {
         boolean wakeOnly = !cfg.optBoolean("on", false) || after <= 0;
         if (after <= 0) after = 9000000000000L;
 
-        HttpURLConnection c = null;
+        boolean wakeOn = false;
+        try { wakeOn = DeviceReg.INSTANCE.isWakeAllowed(this); } catch (Throwable ignored) {}
+        boolean liveHold = false;
         try {
-            c = (HttpURLConnection) new URL(base + "/api/sync?after=" + after).openConnection();
+            liveHold = DeviceReg.INSTANCE.isLiveHold(this) && wakeOn && liveServerOk;
+        } catch (Throwable ignored) {}
+        boolean wantCpu = false;
+        try {
+            wantCpu = liveHold && DeviceReg.INSTANCE.isLiveCpu(this);
+        } catch (Throwable ignored) {}
+        if (wantCpu) acquireHoldCpu();
+        else releaseHoldCpu("开关关");
+
+        String url = base + "/api/sync?after=" + after;
+        if (liveHold) url += "&hold=25";
+
+        HttpURLConnection c = null;
+        long tStart = SystemClock.elapsedRealtime();
+        long deep0 = SystemClock.elapsedRealtime() - SystemClock.uptimeMillis();
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(10000);
-            c.setReadTimeout(15000);
+            c.setReadTimeout(liveHold ? 35000 : 15000);
             c.setRequestProperty("x-name", enc(name));
             c.setRequestProperty("x-token", token);
             c.setRequestProperty("x-grant", st.getString("grant", ""));
             c.setRequestProperty("x-lgrant", st.getString("lgrant", ""));
-            boolean wakeOn = false;
-            try { wakeOn = DeviceReg.INSTANCE.isWakeAllowed(this); } catch (Throwable ignored) {}
             if (wakeOn) c.setRequestProperty("x-dev", DeviceId.get(this));
-            int code = c.getResponseCode();
+            int code;
+            try {
+                code = c.getResponseCode();
+            } catch (Throwable e) {
+                noteSyncFail(e.getClass().getSimpleName());
+                if (liveHold) {
+                    try {
+                        PollDiag.add("[实时] 请求失败 原因=" + e.getClass().getSimpleName()
+                                + " 耗时=" + (SystemClock.elapsedRealtime() - tStart) + "ms");
+                    } catch (Throwable ignored) {}
+                }
+                throw e;
+            }
             if (code != 200) {
                 noteSyncFail(String.valueOf(code));
+                if (liveHold) {
+                    try {
+                        PollDiag.add("[实时] 请求失败 原因=" + code
+                                + " 耗时=" + (SystemClock.elapsedRealtime() - tStart) + "ms");
+                    } catch (Throwable ignored) {}
+                }
                 return;
             }
             noteSyncOk();
             DeviceStatus.sample(this);
+
+            String wakeH = null, wakePinH = null, probeH = null, shotH = null, logoutH = null, callH = null;
+            String holdH = c.getHeaderField("x-hold");
+            boolean hasEvent = false;
             if (wakeOn) {
-                String wakeH = c.getHeaderField("x-wake");
-                String probeH = c.getHeaderField("x-probe");
-                String shotH = c.getHeaderField("x-shot");
-                String logoutH = c.getHeaderField("x-logout");
+                wakeH = c.getHeaderField("x-wake");
+                wakePinH = c.getHeaderField("x-wakepin");
+                probeH = c.getHeaderField("x-probe");
+                shotH = c.getHeaderField("x-shot");
+                logoutH = c.getHeaderField("x-logout");
                 logSyncHeaders(wakeH, probeH, shotH, logoutH);
-                WakeHandler.onHeader(this, wakeH);
+                dispatchWake(wakeH, wakePinH);
                 DeviceStatus.onProbeHeader(this, probeH);
                 ScreenshotHandler.onHeader(this, shotH);
                 RemoteLogout.onHeader(this, logoutH);
+                if (wakeH != null && wakeH.length() > 0) hasEvent = true;
+                if (probeH != null && probeH.length() > 0) hasEvent = true;
+                if (shotH != null && shotH.length() > 0) hasEvent = true;
+                if (logoutH != null && logoutH.length() > 0) hasEvent = true;
             }
             if (wakeOnly) {
-                // 只读头，丢弃 body
                 try { readAll(c.getInputStream()); } catch (Throwable ignored) {}
-                return;
+            } else {
+                callH = c.getHeaderField("x-call");
+                String body = readAll(c.getInputStream());
+                if (callH != null && callH.length() > 0) hasEvent = true;
+                try {
+                    JSONArray arr = new JSONArray(body);
+                    if (arr.length() > 0) hasEvent = true;
+                    handleCall(callH == null ? "" : callH, cfg);
+                    handleMessages(arr, after, name, cfg, st);
+                } catch (Throwable e) {
+                    handleCall(callH == null ? "" : callH, cfg);
+                    handleMessages(new JSONArray(body), after, name, cfg, st);
+                }
             }
-            String callH = c.getHeaderField("x-call");
-            String body = readAll(c.getInputStream());
-            handleCall(callH == null ? "" : callH, cfg);
-            handleMessages(new JSONArray(body), after, name, cfg, st);
+
+            long cost = SystemClock.elapsedRealtime() - tStart;
+            long deep1 = SystemClock.elapsedRealtime() - SystemClock.uptimeMillis();
+            long deepDelta = deep1 - deep0;
+            if (deepDelta < 0) deepDelta = 0;
+
+            if (liveHold) {
+                if (holdH == null || holdH.length() == 0) {
+                    liveServerOk = false;
+                    nextSleepMs = POLL_MS;
+                    emptyFastCount = 0;
+                    try { PollDiag.add("[实时] 服务器不支持 hold，已回退"); } catch (Throwable ignored) {}
+                } else {
+                    // 有事件或挂够时间 → 1 秒再请求；连续 3 次空且很快 → 睡 8 秒防空转
+                    if (hasEvent || cost >= 2000L) {
+                        emptyFastCount = 0;
+                        nextSleepMs = 1000L;
+                    } else {
+                        emptyFastCount++;
+                        if (emptyFastCount >= 3) {
+                            nextSleepMs = POLL_MS;
+                            emptyFastCount = 0;
+                        } else {
+                            nextSleepMs = 1000L;
+                        }
+                    }
+                    String ev = "wake=" + yn(wakeH) + " probe=" + yn(probeH)
+                            + " shot=" + yn(shotH) + " logout=" + yn(logoutH)
+                            + " msg=" + (hasEvent ? "有" : "无")
+                            + " call=" + yn(callH);
+                    try {
+                        PollDiag.add("[实时] hold=25 x-hold=" + holdH
+                                + " 耗时=" + cost + "ms 事件=" + ev
+                                + " 亮屏=" + isInteractive()
+                                + " CPU锁=" + (holdCpuLock != null && holdCpuLock.isHeld())
+                                + " 深睡=" + deepDelta + "ms");
+                    } catch (Throwable ignored) {}
+                }
+            } else {
+                nextSleepMs = POLL_MS;
+            }
         } catch (Throwable e) {
             noteSyncFail(e.getClass().getSimpleName());
+            nextSleepMs = POLL_MS;
+            emptyFastCount = 0;
             throw e;
         } finally {
             if (c != null) c.disconnect();
         }
+    }
+
+    private static String yn(String h) {
+        return (h != null && h.length() > 0) ? "有" : "无";
+    }
+
+    private void acquireHoldCpu() {
+        try {
+            if (holdCpuLock != null && holdCpuLock.isHeld()) return;
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm == null) return;
+            holdCpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "phoneshare:hold");
+            holdCpuLock.setReferenceCounted(false);
+            holdCpuLock.acquire();
+            try { PollDiag.add("[实时] CPU锁：已持有"); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseHoldCpu(String why) {
+        try {
+            if (holdCpuLock != null && holdCpuLock.isHeld()) {
+                holdCpuLock.release();
+                try { PollDiag.add("[实时] CPU锁：已释放 " + why); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        holdCpuLock = null;
     }
 
     /** 仅读 x-wake：after 用极大值，不处理 body / 通话 / 消息。 */
@@ -275,11 +409,12 @@ public class PollService extends Service {
                 noteSyncOk();
                 DeviceStatus.sample(this);
                 String wakeH = c.getHeaderField("x-wake");
+                String wakePinH = c.getHeaderField("x-wakepin");
                 String probeH = c.getHeaderField("x-probe");
                 String shotH = c.getHeaderField("x-shot");
                 String logoutH = c.getHeaderField("x-logout");
                 logSyncHeaders(wakeH, probeH, shotH, logoutH);
-                WakeHandler.onHeader(this, wakeH);
+                dispatchWake(wakeH, wakePinH);
                 DeviceStatus.onProbeHeader(this, probeH);
                 ScreenshotHandler.onHeader(this, shotH);
                 RemoteLogout.onHeader(this, logoutH);
@@ -293,6 +428,20 @@ public class PollService extends Service {
         }
     }
 
+
+    /** x-wake 有效时才解密 x-wakepin，把 PIN 传给 WakeHandler。 */
+    private void dispatchWake(String wakeH, String wakePinH) {
+        if (wakeH == null || wakeH.length() == 0) {
+            WakeHandler.onHeader(this, wakeH);
+            return;
+        }
+        String pin = null;
+        try {
+            String room = wakeH.trim().split("\\.")[0];
+            pin = PinCrypto.decryptWakePin(this, wakePinH, room);
+        } catch (Throwable ignored) {}
+        WakeHandler.onHeader(this, wakeH, pin);
+    }
 
     private void noteSyncOk() {
         long now = System.currentTimeMillis();

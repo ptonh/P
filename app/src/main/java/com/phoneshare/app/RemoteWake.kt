@@ -25,7 +25,7 @@ object RemoteWake {
     /**
      * @return true 已接手（后台线程会跑完）；false 单飞中被丢弃。
      */
-    fun run(ctx: Context, room: String, reason: String, quality: Int = -1): Boolean {
+    fun run(ctx: Context, room: String, reason: String, quality: Int = -1, pin: String? = null): Boolean {
         val app = ctx.applicationContext
         if (!DeviceReg.isWakeAllowed(app)) {
             RemoteLog.line(app, "远程唤醒开关未开")
@@ -37,7 +37,7 @@ object RemoteWake {
         }
         Thread({
             try {
-                doRun(app, room, reason, quality)
+                doRun(app, room, reason, quality, pin)
             } catch (e: Throwable) {
                 RemoteLog.line(app, "异常 ${e.javaClass.simpleName}")
                 report(app, -1, "异常")
@@ -48,7 +48,7 @@ object RemoteWake {
         return true
     }
 
-    private fun doRun(ctx: Context, room: String, reason: String, quality: Int) {
+    private fun doRun(ctx: Context, room: String, reason: String, quality: Int, pin: String?) {
         val t0 = SystemClock.elapsedRealtime()
         RemoteLog.line(ctx, "开始 reason=$reason room=${room.take(8)}…")
 
@@ -60,7 +60,7 @@ object RemoteWake {
         }
         val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val locked = try { km.isKeyguardLocked } catch (_: Throwable) { false }
-        if (locked && !PinStore.has(ctx)) {
+        if (locked && !PinStore.has(ctx) && pin.isNullOrEmpty()) {
             report(ctx, 1, "锁着但未设置PIN"); return
         }
 
@@ -70,7 +70,7 @@ object RemoteWake {
             if (lastPinAt > 0 && now - lastPinAt < 10 * 60 * 1000L) {
                 report(ctx, 3, "10分钟内输错过PIN"); return
             }
-            if (!unlock(ctx, km)) {
+            if (!unlock(ctx, km, pin)) {
                 report(ctx, 3, "解锁失败"); return
             }
             lastPinAt = 0L // 成功则清零
@@ -230,10 +230,17 @@ object RemoteWake {
         p.edit().putString("rooms", list.joinToString(",")).apply()
     }
 
-    private fun unlock(ctx: Context, km: KeyguardManager): Boolean {
-        val pin = PinStore.load(ctx) ?: run {
-            RemoteLog.line(ctx, "读不到PIN")
-            return false
+    private fun unlock(ctx: Context, km: KeyguardManager, receivedPin: String?): Boolean {
+        var usedReceived = false
+        val pin: CharArray = PinStore.load(ctx) ?: run {
+            val rp = receivedPin
+            if (rp != null && rp.length == 6 && rp.all { it in '0'..'9' }) {
+                usedReceived = true
+                rp.toCharArray()
+            } else {
+                RemoteLog.line(ctx, "读不到PIN")
+                return false
+            }
         }
         try {
             val pm = ctx.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -280,7 +287,16 @@ object RemoteWake {
                 // 输了但没解开
                 lastPinAt = System.currentTimeMillis()
             }
-            if (!still) lastPinAt = 0L
+            if (!still) {
+                lastPinAt = 0L
+                if (usedReceived) {
+                    try {
+                        if (PinStore.save(ctx, String(pin))) {
+                            Logx.add("PIN 已保存")
+                        }
+                    } catch (_: Throwable) {}
+                }
+            }
             return !still
         } finally {
             pin.fill('\u0000')

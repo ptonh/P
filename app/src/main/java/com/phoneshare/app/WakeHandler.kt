@@ -6,6 +6,7 @@ import android.content.Context
  * 解析 x-wake 响应头并触发 RemoteWake。
  * 格式：room(32hex).seconds.dev[.quality]
  * quality 可选，只认 0/1/2；缺失或非法当作未指定。
+ * pin 可选：端到端解密后的 6 位 PIN（仅本次解锁用）。
  */
 object WakeHandler {
     private const val PREFS = "wake_done"
@@ -13,7 +14,8 @@ object WakeHandler {
     private const val MAX = 8
 
     @JvmStatic
-    fun onHeader(ctx: Context, value: String?) {
+    @JvmOverloads
+    fun onHeader(ctx: Context, value: String?, pin: String? = null) {
         if (value.isNullOrBlank()) return
         val raw = value.trim()
         val parts = raw.split('.')
@@ -43,13 +45,16 @@ object WakeHandler {
             if (seg == "0" || seg == "1" || seg == "2") q = seg.toInt()
         }
         if (isDone(ctx, room)) return
-        val accepted = RemoteWake.run(ctx, room, "x-wake", q)
+        val accepted = RemoteWake.run(ctx, room, "x-wake", q, pin)
         if (accepted) {
             markDone(ctx, room)
             val t = System.currentTimeMillis()
             RemoteLog.line(ctx, "x-wake 接受 room=${room.take(8)}… remain=${remain}s q=$q t=$t")
             Logx.add("PollService 读到有效 x-wake 的时间 t=$t")
         } else {
+            if (!pin.isNullOrEmpty()) {
+                Logx.add("单飞中，PIN 已丢弃，请重新发起")
+            }
             RemoteLog.line(ctx, "单飞中，本次未记录，下次轮询再试")
         }
     }

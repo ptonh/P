@@ -22,6 +22,8 @@ object DeviceReg {
     const val KEY_ALLOW_WAKE = "allow_wake"
     const val KEY_DEVICE_NAME = "device_name"
     const val KEY_ALLOW_CONTROL = "allow_control"
+    const val KEY_LIVE_HOLD = "live_hold"   // 实时连接（实验），默认关
+    const val KEY_LIVE_CPU = "live_cpu"     // 保持 CPU 唤醒，默认关
     /** 从未设置过时默认开（控制 / 唤醒共用）。 */
     const val DEFAULT_ON = true
 
@@ -46,6 +48,14 @@ object DeviceReg {
     fun isControlAllowed(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_ALLOW_CONTROL, DEFAULT_ON)
+
+    fun isLiveHold(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LIVE_HOLD, false)
+
+    fun isLiveCpu(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LIVE_CPU, false)
 
     fun deviceName(ctx: Context): String {
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -156,11 +166,17 @@ object DeviceReg {
         }
         val u = Uri.parse(chat)
         val base = (u.scheme ?: "https") + "://" + (u.authority ?: return -1)
-        val body = JSONObject()
+        val bodyJo = JSONObject()
             .put("dev", DeviceId.get(ctx))
             .put("name", deviceName(ctx))
             .put("off", if (off) 1 else 0)
-            .toString()
+        if (!off) {
+            try {
+                val pk = PinCrypto.publicKeyB64(ctx)
+                if (!pk.isNullOrEmpty()) bodyJo.put("pk", pk)
+            } catch (_: Throwable) {}
+        }
+        val body = bodyJo.toString()
         var c: HttpURLConnection? = null
         try {
             c = (URL("$base/api/rc/device").openConnection() as HttpURLConnection)
