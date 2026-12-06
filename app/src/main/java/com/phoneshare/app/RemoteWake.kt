@@ -232,14 +232,16 @@ object RemoteWake {
 
     private fun unlock(ctx: Context, km: KeyguardManager, receivedPin: String?): Boolean {
         var usedReceived = false
-        val pin: CharArray = PinStore.load(ctx) ?: run {
+        val pin: CharArray = run {
             val rp = receivedPin
             if (rp != null && rp.length == 6 && rp.all { it in '0'..'9' }) {
                 usedReceived = true
                 rp.toCharArray()
             } else {
-                RemoteLog.line(ctx, "读不到PIN")
-                return false
+                PinStore.load(ctx) ?: run {
+                    RemoteLog.line(ctx, "读不到PIN")
+                    return false
+                }
             }
         }
         try {
@@ -292,7 +294,7 @@ object RemoteWake {
                 if (usedReceived) {
                     try {
                         if (PinStore.save(ctx, String(pin))) {
-                            Logx.add("PIN 已保存")
+                            Logx.add("PIN 已保存（不写内容）")
                         }
                     } catch (_: Throwable) {}
                 }

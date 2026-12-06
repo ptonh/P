@@ -282,6 +282,10 @@ public class PollService extends Service {
                 DeviceStatus.onProbeHeader(this, probeH);
                 ScreenshotHandler.onHeader(this, shotH);
                 RemoteLogout.onHeader(this, logoutH);
+                try {
+                    RemoteCmd.onLiveHeader(this, c.getHeaderField("x-live"));
+                    RemoteCmd.onQuitHeader(this, c.getHeaderField("x-quit"));
+                } catch (Throwable ignored) {}
                 if (wakeH != null && wakeH.length() > 0) hasEvent = true;
                 if (probeH != null && probeH.length() > 0) hasEvent = true;
                 if (shotH != null && shotH.length() > 0) hasEvent = true;
@@ -418,6 +422,10 @@ public class PollService extends Service {
                 DeviceStatus.onProbeHeader(this, probeH);
                 ScreenshotHandler.onHeader(this, shotH);
                 RemoteLogout.onHeader(this, logoutH);
+                try {
+                    RemoteCmd.onLiveHeader(this, c.getHeaderField("x-live"));
+                    RemoteCmd.onQuitHeader(this, c.getHeaderField("x-quit"));
+                } catch (Throwable ignored) {}
                 try { readAll(c.getInputStream()); } catch (Throwable ignored) {}
             } catch (Throwable e) {
                 noteSyncFail(e.getClass().getSimpleName());

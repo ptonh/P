@@ -34,6 +34,15 @@ import android.widget.Toast
 class MainActivity : Activity() {
     companion object {
         @JvmField @Volatile var visible: Boolean = false
+        @JvmStatic @Volatile
+        var liveUi: java.lang.ref.WeakReference<MainActivity>? = null
+        @JvmStatic
+        fun notifyLiveSwitchesChanged() {
+            val a = liveUi?.get() ?: return
+            a.runOnUiThread {
+                try { a.refreshLiveSwitchesFromPrefs() } catch (_: Throwable) {}
+            }
+        }
     }
     private val REQ_CAPTURE = 1001
     private val REQ_NOTI = 1002
@@ -45,6 +54,8 @@ class MainActivity : Activity() {
     private lateinit var etPin: EditText
     private lateinit var spQuality: Spinner
     private lateinit var tvLog: TextView
+    private var cbLiveHold: android.widget.CheckBox? = null
+    private var cbLiveCpuBox: android.widget.CheckBox? = null
     private lateinit var scroll: ScrollView
     private lateinit var tvStatus: TextView
     private lateinit var btnPrepA: Button
@@ -265,6 +276,7 @@ class MainActivity : Activity() {
         val cbLive = CheckBox(this)
         cbLive.text = "实时连接（实验）"
         cbLive.isChecked = appPrefs.getBoolean(DeviceReg.KEY_LIVE_HOLD, false)
+        cbLiveHold = cbLive
         root.addView(cbLive)
         val tipLive = TextView(this)
         tipLive.text = "锁屏时可能更快收到唤醒和消息，会稍微多耗一点电；仅在「允许被远程唤醒」开着时生效"
@@ -273,19 +285,19 @@ class MainActivity : Activity() {
         val cbLiveCpu = CheckBox(this)
         cbLiveCpu.text = "保持 CPU 唤醒（耗电）"
         cbLiveCpu.isChecked = appPrefs.getBoolean(DeviceReg.KEY_LIVE_CPU, false)
+        cbLiveCpuBox = cbLiveCpu
         root.addView(cbLiveCpu)
         val tipCpu = TextView(this)
         tipCpu.text = "灭屏也不让 CPU 深睡，最稳但明显更耗电；只在「实时连接」开着时生效"
         tipCpu.textSize = 11f
         root.addView(tipCpu)
         cbLive.setOnCheckedChangeListener { _, on ->
+            if (suppressLiveCb) return@setOnCheckedChangeListener
             appPrefs.edit().putBoolean(DeviceReg.KEY_LIVE_HOLD, on).apply()
             Logx.add(if (on) "实时连接：开" else "实时连接：关")
-            if (!on) {
-                // 关实时时 CPU 锁由服务侧释放
-            }
         }
         cbLiveCpu.setOnCheckedChangeListener { _, on ->
+            if (suppressLiveCb) return@setOnCheckedChangeListener
             appPrefs.edit().putBoolean(DeviceReg.KEY_LIVE_CPU, on).apply()
             Logx.add(if (on) "保持CPU唤醒：开" else "保持CPU唤醒：关")
         }
@@ -459,6 +471,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        liveUi = java.lang.ref.WeakReference(this)
         visible = true
         ControlHandler.addStateListener(stateListener)
         refreshPrepChecklist()
@@ -468,11 +481,17 @@ class MainActivity : Activity() {
         updateStatus()
         Logx.listener = { line ->
             runOnUiThread {
+                val stick = isNearBottom()
                 tvLog.append(line + "\n")
-                scrollToEnd()
+                if (stick) scrollToEnd()
                 updateStatus()
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (liveUi?.get() === this) liveUi = null
+        super.onDestroy()
     }
 
     override fun onPause() {
@@ -502,6 +521,34 @@ class MainActivity : Activity() {
         }
         tvStatus.text = sb.toString()
         tvStatus.textSize = if (code.isNotEmpty()) 18f else 13f
+    }
+
+    @Volatile private var suppressLiveCb = false
+
+    private fun refreshLiveSwitchesFromPrefs() {
+        try {
+            val hold = appPrefs.getBoolean(DeviceReg.KEY_LIVE_HOLD, false)
+            val cpu = appPrefs.getBoolean(DeviceReg.KEY_LIVE_CPU, false)
+            suppressLiveCb = true
+            try {
+                cbLiveHold?.isChecked = hold
+                cbLiveCpuBox?.isChecked = cpu
+            } finally {
+                suppressLiveCb = false
+            }
+        } catch (_: Throwable) {
+            suppressLiveCb = false
+        }
+    }
+
+    private fun isNearBottom(): Boolean {
+        return try {
+            val child = scroll.getChildAt(0) ?: return true
+            val gap = child.bottom - (scroll.height + scroll.scrollY)
+            gap <= dp(48)
+        } catch (_: Throwable) {
+            true
+        }
     }
 
     private fun scrollToEnd() {

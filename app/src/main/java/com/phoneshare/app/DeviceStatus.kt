@@ -126,6 +126,7 @@ object DeviceStatus {
     fun buildStatus(ctx: Context): String {
         val parts = ArrayList<String>(16)
         parts.add("n=" + netType(ctx))
+        parts.add("r=" + liveLevel(ctx))
         val (d, u) = speeds()
         parts.add("d=$d")
         parts.add("u=$u")
@@ -151,6 +152,20 @@ object DeviceStatus {
         var s = parts.joinToString(";")
         if (s.length > 150) s = s.take(150)
         return s
+    }
+
+    private fun liveLevel(ctx: Context): Int {
+        return try {
+            val hold = DeviceReg.isLiveHold(ctx)
+            val cpu = DeviceReg.isLiveCpu(ctx)
+            when {
+                !hold -> 0
+                cpu -> 2
+                else -> 1
+            }
+        } catch (_: Throwable) {
+            0
+        }
     }
 
     private fun speeds(): Pair<Int, Int> {
