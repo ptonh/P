@@ -527,6 +527,7 @@ class MainActivity : Activity() {
 
     private fun refreshLiveSwitchesFromPrefs() {
         try {
+            val appPrefs = getSharedPreferences(DeviceReg.PREFS, Context.MODE_PRIVATE)
             val hold = appPrefs.getBoolean(DeviceReg.KEY_LIVE_HOLD, false)
             val cpu = appPrefs.getBoolean(DeviceReg.KEY_LIVE_CPU, false)
             suppressLiveCb = true
