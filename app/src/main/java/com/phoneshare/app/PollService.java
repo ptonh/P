@@ -47,7 +47,7 @@ public class PollService extends Service {
     private static final int KEEP_IMPORTANCE = NotificationManager.IMPORTANCE_NONE;
     private static final int NID = 2001;
 
-    private volatile boolean running = false;
+    private static volatile boolean running = false;
     private Thread th;
     private final Map<Integer, Integer> unread = new HashMap<Integer, Integer>();
     private String lastCallId = "";
