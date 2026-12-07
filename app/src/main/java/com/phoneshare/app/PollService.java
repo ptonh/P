@@ -192,6 +192,29 @@ public class PollService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        String mode = scheduledMode ? "定时" : "常驻";
+        String keep = scheduledKeep ? "真" : "假";
+        String msg = (scheduledMode ? "[定时] " : "") + "用户划掉应用，关闭服务 模式=" + mode + " 保持=" + keep;
+        try { Logx.add(msg); } catch (Throwable ignored) {}
+        try { PollDiag.add(msg); } catch (Throwable ignored) {}
+        if (scheduledMode) {
+            try { SchedLog.line(this, msg); } catch (Throwable ignored) {}
+        }
+        try { releaseHoldCpu("划掉应用"); } catch (Throwable ignored) {}
+        scheduledMode = false;
+        scheduledKeep = false;
+        lastEventAt = 0L;
+        running = false;
+        try {
+            if (th != null) th.interrupt();
+        } catch (Throwable ignored) {}
+        try { stopSelf(); } catch (Throwable ignored) {}
+        // 不取消闹钟、不 killProcess
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public void onDestroy() {
         try { PollDiag.add("服务停止"); } catch (Throwable ignored) {}
         releaseHoldCpu("服务停止");

@@ -61,6 +61,11 @@ import android.webkit.WebViewClient;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.os.Looper;
+import android.os.Handler;
+import android.view.animation.Animation;
+import android.view.animation.AlphaAnimation;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -162,6 +167,10 @@ public class ChatActivity extends Activity {
 
     private FrameLayout root;
     private WebView webView;
+    private ImageView splashView;
+    private boolean splashShown = false;
+    private boolean splashRemoved = false;
+    private final Handler splashHandler = new Handler(Looper.getMainLooper());
     private AppChrome chrome;
     private SharedPreferences prefs;
     private ShareBridge shareBridge;
@@ -241,6 +250,7 @@ public class ChatActivity extends Activity {
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
+        maybeShowSplash();
 
         setupWebView();
         current = new WeakReference<ChatActivity>(this);
@@ -537,6 +547,60 @@ public class ChatActivity extends Activity {
         if (it != null && it.getBooleanExtra("call", false)) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
                     | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+        }
+    }
+
+
+    private void maybeShowSplash() {
+        try {
+            File f = SplashStore.INSTANCE.file(this);
+            if (f == null || !f.isFile()) return;
+            android.graphics.Bitmap bmp = SplashStore.INSTANCE.decodeForDisplay(this);
+            if (bmp == null) return;
+            splashView = new ImageView(this);
+            splashView.setImageBitmap(bmp);
+            splashView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            splashView.setClickable(false);
+            splashView.setFocusable(false);
+            root.addView(splashView, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            splashShown = true;
+            splashRemoved = false;
+            splashHandler.postDelayed(new Runnable() {
+                @Override public void run() { removeSplash(true); }
+            }, 10000);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void removeSplash(boolean animated) {
+        if (splashRemoved) return;
+        splashRemoved = true;
+        final ImageView v = splashView;
+        if (v == null) return;
+        if (!animated) {
+            try { root.removeView(v); } catch (Throwable ignored) {}
+            try { v.setImageDrawable(null); } catch (Throwable ignored) {}
+            splashView = null;
+            return;
+        }
+        try {
+            AlphaAnimation a = new AlphaAnimation(1f, 0f);
+            a.setDuration(300);
+            a.setAnimationListener(new Animation.AnimationListener() {
+                @Override public void onAnimationStart(Animation animation) {}
+                @Override public void onAnimationRepeat(Animation animation) {}
+                @Override public void onAnimationEnd(Animation animation) {
+                    try { root.removeView(v); } catch (Throwable ignored) {}
+                    try { v.setImageDrawable(null); } catch (Throwable ignored) {}
+                    if (splashView == v) splashView = null;
+                }
+            });
+            v.startAnimation(a);
+        } catch (Throwable t) {
+            try { root.removeView(v); } catch (Throwable ignored) {}
+            try { v.setImageDrawable(null); } catch (Throwable ignored) {}
+            splashView = null;
         }
     }
 
@@ -1015,6 +1079,9 @@ public class ChatActivity extends Activity {
         @Override
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
+            if (splashShown && !splashRemoved) {
+                removeSplash(true);
+            }
             if (shareBridge != null) shareBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
             if (nativeRelay != null) nativeRelay.setMainUrl(url);

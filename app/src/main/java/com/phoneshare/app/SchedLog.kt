@@ -63,10 +63,11 @@ object SchedLog {
         return Triple(s1, s2, s3)
     }
 
-    fun noteNext(ctx: Context, wallMs: Long) {
+    fun noteNext(ctx: Context, wallMs: Long, suffix: String = "") {
         val s = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(wallMs))
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_NEXT, s).apply()
-        line(ctx, "下一次闹钟约 $s")
+        val shown = s + suffix
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_NEXT, shown).apply()
+        line(ctx, "下一次闹钟约 $shown")
     }
 
     private fun append(ctx: Context, text: String) {

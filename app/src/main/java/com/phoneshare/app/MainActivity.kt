@@ -54,6 +54,7 @@ class MainActivity : Activity() {
     private val REQ_CAPTURE = 1001
     private val REQ_NOTI = 1002
     private val REQ_NOTI_PREP = 1003
+    private val REQ_SPLASH = 1004
 
     private lateinit var etUrl: EditText
     private lateinit var etAuth: EditText
@@ -66,6 +67,7 @@ class MainActivity : Activity() {
     private var cbSchedBox: android.widget.CheckBox? = null
     private var etSchedHours: EditText? = null
     private var etSchedIdleBox: EditText? = null
+    private var etSchedTimesBox: EditText? = null
     @Volatile private var suppressSchedCb = false
     private lateinit var scroll: ScrollView
     private lateinit var tvStatus: TextView
@@ -112,6 +114,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        try { SchedLog.init(applicationContext) } catch (_: Throwable) {}
         // 本界面显示配对码：加 FLAG_SECURE，屏幕共享里这个界面会变黑，观看者读不到配对码
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
@@ -338,6 +341,23 @@ class MainActivity : Activity() {
         etSchedIdle.setText(ScheduleHelper.idleMin(this).toString())
         etSchedIdleBox = etSchedIdle
         root.addView(etSchedIdle)
+        val etSchedTimes = field("固定时刻（留空则按间隔，如 07:00,12:00,18:00）", false)
+        etSchedTimes.inputType = InputType.TYPE_CLASS_TEXT
+        etSchedTimes.setText(ScheduleHelper.timesRaw(this))
+        etSchedTimesBox = etSchedTimes
+        root.addView(etSchedTimes)
+        val btnSaveTimes = button("保存固定时刻") {
+            val raw = etSchedTimes.text?.toString() ?: ""
+            if (!ScheduleHelper.setTimes(this, raw)) {
+                Toast.makeText(this, "格式不对", Toast.LENGTH_SHORT).show()
+            } else {
+                val shown = ScheduleHelper.timesRaw(this)
+                etSchedTimes.setText(shown)
+                Toast.makeText(this, if (shown.isEmpty()) "已清除固定时刻，按间隔启动" else "固定时刻已保存", Toast.LENGTH_SHORT).show()
+                refreshSchedUiFromPrefs()
+            }
+        }
+        root.addView(btnSaveTimes)
         val tvSchedSummary = TextView(this)
         tvSchedSummary.textSize = 11f
         tvSchedSummaryRef = tvSchedSummary
@@ -354,6 +374,10 @@ class MainActivity : Activity() {
             val idle = etSchedIdle.text?.toString()?.toIntOrNull() ?: 5
             ScheduleHelper.setHours(this, h)
             ScheduleHelper.setIdleMin(this, idle)
+            val timesRaw = etSchedTimesBox?.text?.toString() ?: ""
+            if (timesRaw.isNotEmpty() && !ScheduleHelper.setTimes(this, timesRaw)) {
+                Toast.makeText(this, "格式不对", Toast.LENGTH_SHORT).show()
+            }
             ScheduleHelper.setOn(this, on)
             Logx.add(if (on) "定时启动：开 间隔=${ScheduleHelper.hours(this)}h 空闲=${ScheduleHelper.idleMin(this)}m" else "定时启动：关")
             if (on) {
@@ -365,6 +389,33 @@ class MainActivity : Activity() {
                 } catch (_: Throwable) {}
             }
         }
+
+        val tvSplash = TextView(this)
+        tvSplash.text = SplashStore.statusText(this)
+        tvSplash.textSize = 12f
+        tvSplashView = tvSplash
+        root.addView(tvSplash)
+        val rowSplash = LinearLayout(this)
+        rowSplash.orientation = LinearLayout.HORIZONTAL
+        rowSplash.addView(button("选择图片") {
+            try {
+                val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                @Suppress("DEPRECATION")
+                startActivityForResult(i, REQ_SPLASH)
+            } catch (e: Throwable) {
+                Toast.makeText(this, "无法打开图片选择器", Toast.LENGTH_SHORT).show()
+            }
+        })
+        rowSplash.addView(button("清除") {
+            SplashStore.clear(this)
+            tvSplash.text = SplashStore.statusText(this)
+            Toast.makeText(this, "已清除启动图", Toast.LENGTH_SHORT).show()
+        })
+        root.addView(rowSplash)
 
         val pinTip = TextView(this)
         pinTip.text = "远程唤醒解锁 PIN（仅 6 位数字，Keystore 加密保存，不写日志）"
@@ -538,7 +589,7 @@ class MainActivity : Activity() {
         liveUi = java.lang.ref.WeakReference(this)
         visible = true
         try {
-            if (ScheduleHelper.isOn(this)) ScheduleHelper.scheduleNext(this)
+            if (ScheduleHelper.isOn(this)) ScheduleHelper.ensureScheduled(this)
             PollService.noteUserPresent()
         } catch (_: Throwable) {}
         ControlHandler.addStateListener(stateListener)
@@ -594,6 +645,7 @@ class MainActivity : Activity() {
     @Volatile private var suppressLiveCb = false
 
     private var tvSchedSummaryRef: TextView? = null
+    private var tvSplashView: TextView? = null
 
     private fun refreshSchedUiFromPrefs() {
         try {
@@ -602,6 +654,7 @@ class MainActivity : Activity() {
                 cbSchedBox?.isChecked = ScheduleHelper.isOn(this)
                 etSchedHours?.setText(ScheduleHelper.hours(this).toString())
                 etSchedIdleBox?.setText(ScheduleHelper.idleMin(this).toString())
+                etSchedTimesBox?.setText(ScheduleHelper.timesRaw(this))
             } finally {
                 suppressSchedCb = false
             }
@@ -729,6 +782,20 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SPLASH) {
+            if (resultCode == RESULT_OK && data?.data != null) {
+                val info = SplashStore.saveFromUri(this, data.data!!)
+                if (info != null) {
+                    Toast.makeText(this, "启动图已保存 $info", Toast.LENGTH_SHORT).show()
+                    Logx.add("启动图已保存 $info")
+                    try { tvSplashView?.text = SplashStore.statusText(this) } catch (_: Throwable) {}
+                } else {
+                    Toast.makeText(this, "图片读取失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+            // 刷新文案：重建界面麻烦，下次进入设置页可见
+            return
+        }
         if (requestCode != REQ_CAPTURE) return
         if (resultCode != RESULT_OK || data == null) {
             Logx.add("已取消屏幕共享授权")

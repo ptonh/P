@@ -70,6 +70,9 @@ object RemoteCmd {
         p.edit().putLong(KEY_SCHED_TS, ts).apply()
         if (on == 1) {
             ScheduleHelper.setHours(ctx, hours)
+            if (ScheduleHelper.fixedTimes(ctx).isNotEmpty()) {
+                try { SchedLog.line(ctx, "固定时刻优先，间隔未生效") } catch (_: Throwable) {}
+            }
             ScheduleHelper.setOn(ctx, true)
             // 若服务正在跑且非定时模式 → 转入定时模式（不保持）
             try { PollService.enterScheduledFromRemote() } catch (_: Throwable) {}
