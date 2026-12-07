@@ -196,7 +196,7 @@ public class PollService extends Service {
         String mode = scheduledMode ? "定时" : "常驻";
         String keep = scheduledKeep ? "真" : "假";
         String msg = (scheduledMode ? "[定时] " : "") + "用户划掉应用，关闭服务 模式=" + mode + " 保持=" + keep;
-        try { Logx.add(msg); } catch (Throwable ignored) {}
+        try { Logx.INSTANCE.add(msg); } catch (Throwable ignored) {}
         try { PollDiag.add(msg); } catch (Throwable ignored) {}
         if (scheduledMode) {
             try { SchedLog.line(this, msg); } catch (Throwable ignored) {}
