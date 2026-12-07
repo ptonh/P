@@ -50,6 +50,38 @@ object RemoteCmd {
         try { MainActivity.notifyLiveSwitchesChanged() } catch (_: Throwable) {}
     }
 
+
+    private const val KEY_SCHED_TS = "sched_ts"
+
+    @JvmStatic
+    fun onSchedHeader(ctx: Context, raw: String?) {
+        if (raw.isNullOrBlank()) return
+        if (!DeviceReg.isWakeAllowed(ctx)) return
+        val parts = raw.trim().split('.')
+        if (parts.size < 3) return
+        val on = parts[0].toIntOrNull() ?: return
+        if (on != 0 && on != 1) return
+        val hours = parts[1].toIntOrNull() ?: return
+        if (hours !in 1..12) return
+        val ts = parts[2].toLongOrNull() ?: return
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prev = p.getLong(KEY_SCHED_TS, 0L)
+        if (ts <= prev) return
+        p.edit().putLong(KEY_SCHED_TS, ts).apply()
+        if (on == 1) {
+            ScheduleHelper.setHours(ctx, hours)
+            ScheduleHelper.setOn(ctx, true)
+            // 若服务正在跑且非定时模式 → 转入定时模式（不保持）
+            try { PollService.enterScheduledFromRemote() } catch (_: Throwable) {}
+        } else {
+            ScheduleHelper.setOn(ctx, false)
+            try { PollService.clearScheduledMode() } catch (_: Throwable) {}
+        }
+        SchedLog.line(ctx, "远程设置 开关 $on 间隔 $hours 小时")
+        try { PollDiag.add("[定时] 远程设置 开关=$on 间隔=${hours}h") } catch (_: Throwable) {}
+        try { MainActivity.notifySchedUiChanged() } catch (_: Throwable) {}
+    }
+
     @JvmStatic
     fun onQuitHeader(ctx: Context, raw: String?) {
         if (raw.isNullOrBlank()) return

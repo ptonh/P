@@ -62,6 +62,51 @@ public class PollService extends Service {
     private static long nextSleepMs = POLL_MS;
     private static int emptyFastCount = 0;
     private PowerManager.WakeLock holdCpuLock;
+    /** 定时启动模式：闹钟/开机拉起；有事件后 keep=true 不再自动关 */
+    private static volatile boolean scheduledMode = false;
+    private static volatile boolean scheduledKeep = false;
+    private static volatile long lastEventAt = 0L;
+
+    public static boolean isScheduledMode() {
+        return scheduledMode;
+    }
+
+    /** 远程打开定时：服务已在跑且不在定时模式时转入定时（不保持） */
+    public static void enterScheduledFromRemote() {
+        if (!running) return;
+        if (scheduledMode) return;
+        scheduledMode = true;
+        scheduledKeep = false;
+        lastEventAt = System.currentTimeMillis();
+        try { SchedLog.line(null, "[定时] 远程开启，转入定时模式"); } catch (Throwable ignored) {}
+        try { PollDiag.add("[定时] 远程开启，转入定时模式"); } catch (Throwable ignored) {}
+    }
+
+    public static void clearScheduledMode() {
+        scheduledMode = false;
+        scheduledKeep = false;
+        lastEventAt = 0L;
+    }
+
+    public static void noteUserPresent() {
+        if (scheduledMode && !scheduledKeep) {
+            scheduledKeep = true;
+            lastEventAt = System.currentTimeMillis();
+            try { SchedLog.line(null, "[定时] 保持=真 原因=用户打开应用"); } catch (Throwable ignored) {}
+            try { PollDiag.add("[定时] 保持=真 原因=用户打开应用"); } catch (Throwable ignored) {}
+        } else if (scheduledMode) {
+            lastEventAt = System.currentTimeMillis();
+        }
+    }
+
+    private void noteEvent(String why) {
+        lastEventAt = System.currentTimeMillis();
+        if (scheduledMode && !scheduledKeep) {
+            scheduledKeep = true;
+            try { SchedLog.line(null, "[定时] 保持=真 原因=" + why); } catch (Throwable ignored) {}
+            try { PollDiag.add("[定时] 保持=真 原因=" + why); } catch (Throwable ignored) {}
+        }
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -107,13 +152,33 @@ public class PollService extends Service {
         } catch (Throwable ignored) {
         }
         Notifier.init(this);
+        boolean fromSched = intent != null && intent.getBooleanExtra("scheduled", false);
+        if (fromSched) {
+            if (running) {
+                try { SchedLog.line(this, "[定时] 闹钟到点，服务已在运行，忽略"); } catch (Throwable ignored) {}
+                try { PollDiag.add("[定时] 闹钟到点，服务已在运行，忽略"); } catch (Throwable ignored) {}
+            } else {
+                scheduledMode = true;
+                scheduledKeep = false;
+                lastEventAt = System.currentTimeMillis();
+                try { SchedLog.line(this, "[定时] 启动 原因=服务"); } catch (Throwable ignored) {}
+                try { PollDiag.add("[定时] 启动 scheduled=true"); } catch (Throwable ignored) {}
+            }
+        } else if (!running) {
+            // 非闹钟启动：常驻模式，清掉残留定时状态
+            scheduledMode = false;
+            scheduledKeep = false;
+            lastEventAt = 0L;
+        }
         if (!running) {
             running = true;
             try { PollDiag.init(getApplicationContext()); } catch (Throwable ignored) {}
+            try { SchedLog.INSTANCE.init(getApplicationContext()); } catch (Throwable ignored) {}
             try {
                 PollDiag.add("服务启动 pid=" + android.os.Process.myPid()
                         + " 时间=" + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-                        .format(new java.util.Date()));
+                        .format(new java.util.Date())
+                        + (fromSched ? " scheduled=1" : ""));
             } catch (Throwable ignored) {}
             th = new Thread(new Runnable() {
                 @Override
@@ -155,11 +220,28 @@ public class PollService extends Service {
                     }
                 }
                 lastTickAt = now;
+                // 定时模式：无事件超时则自动关闭
+                if (scheduledMode && !scheduledKeep) {
+                    int idleMin = 5;
+                    try { idleMin = ScheduleHelper.INSTANCE.idleMin(this); } catch (Throwable ignored) {}
+                    if (lastEventAt > 0L && now - lastEventAt >= idleMin * 60_000L) {
+                        try { SchedLog.line(this, "[定时] 无事件，自动关闭"); } catch (Throwable ignored) {}
+                        try { PollDiag.add("[定时] 无事件，自动关闭"); } catch (Throwable ignored) {}
+                        releaseHoldCpu("定时自动关闭");
+                        scheduledMode = false;
+                        scheduledKeep = false;
+                        lastEventAt = 0L;
+                        running = false;
+                        stopSelf();
+                        break;
+                    }
+                }
                 // 设备登记心跳 / 账号改名重登（仅唤醒开关开时）
                 try { DeviceReg.INSTANCE.onPollTick(this); } catch (Throwable ignored) {}
                 boolean wakeOn = false;
                 try { wakeOn = DeviceReg.INSTANCE.isWakeAllowed(this); } catch (Throwable ignored) {}
                 if (ChatActivity.visible) {
+                    noteEvent("聊天页前台");
                     unread.clear();
                     lastCallId = "";
                     if (wakeOn) wakeCheck();
@@ -284,6 +366,7 @@ public class PollService extends Service {
                 RemoteLogout.onHeader(this, logoutH);
                 try {
                     RemoteCmd.onLiveHeader(this, c.getHeaderField("x-live"));
+                    RemoteCmd.onSchedHeader(this, c.getHeaderField("x-sched"));
                     RemoteCmd.onQuitHeader(this, c.getHeaderField("x-quit"));
                 } catch (Throwable ignored) {}
                 if (wakeH != null && wakeH.length() > 0) hasEvent = true;
@@ -313,6 +396,9 @@ public class PollService extends Service {
             long deepDelta = deep1 - deep0;
             if (deepDelta < 0) deepDelta = 0;
 
+            if (hasEvent) {
+                noteEvent("同步有事件");
+            }
             if (liveHold) {
                 if (holdH == null || holdH.length() == 0) {
                     liveServerOk = false;
@@ -424,8 +510,15 @@ public class PollService extends Service {
                 RemoteLogout.onHeader(this, logoutH);
                 try {
                     RemoteCmd.onLiveHeader(this, c.getHeaderField("x-live"));
+                    RemoteCmd.onSchedHeader(this, c.getHeaderField("x-sched"));
                     RemoteCmd.onQuitHeader(this, c.getHeaderField("x-quit"));
                 } catch (Throwable ignored) {}
+                if ((wakeH != null && wakeH.length() > 0)
+                        || (probeH != null && probeH.length() > 0)
+                        || (shotH != null && shotH.length() > 0)
+                        || (logoutH != null && logoutH.length() > 0)) {
+                    noteEvent("wakeCheck有头");
+                }
                 try { readAll(c.getInputStream()); } catch (Throwable ignored) {}
             } catch (Throwable e) {
                 noteSyncFail(e.getClass().getSimpleName());

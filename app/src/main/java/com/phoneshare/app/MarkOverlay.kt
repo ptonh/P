@@ -31,6 +31,7 @@ object MarkOverlay {
     private var wm: WindowManager? = null
     private var view: MarkView? = null
     private var appCtx: Context? = null
+    @Volatile private var lastNoPermLogAt = 0L
 
     fun ensure(ctx: Context) {
         appCtx = ctx.applicationContext
@@ -63,7 +64,11 @@ object MarkOverlay {
             val ctx = appCtx ?: return@post
             if (!canDraw(ctx)) {
                 try { PermNotifier.show(ctx, "overlay") } catch (_: Throwable) {}
-                Logx.add("标记：无悬浮窗权限，忽略")
+                val now = System.currentTimeMillis()
+                if (now - lastNoPermLogAt >= 10_000L) {
+                    lastNoPermLogAt = now
+                    Logx.add("标记：无悬浮窗权限，忽略")
+                }
                 return@post
             }
             show(ctx)

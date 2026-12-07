@@ -62,6 +62,7 @@ class RtcSession(
         @Volatile var dirty = false
         @Volatile var iceState = ""
         @Volatile var dcOpen = false
+        @Volatile var active = false
         @Volatile var lastRx = System.currentTimeMillis()
         @Volatile var peerBye = false
         @Volatile var peerAway = false
@@ -249,6 +250,7 @@ class RtcSession(
     }
 
     private fun cleanupAll() {
+        try { MarkOverlay.hide() } catch (_: Throwable) {}
         try { capturer?.stopCapture() } catch (e: Throwable) {}
         try { capturer?.dispose() } catch (e: Throwable) {}
         try { track?.dispose() } catch (e: Throwable) {}
@@ -547,6 +549,7 @@ class RtcSession(
                 override fun onStateChange() {
                     if (ch.state() == DataChannel.State.OPEN) {
                         st.dcOpen = true
+                        st.active = true
                         st.lastRx = System.currentTimeMillis()
                         Logx.add("控制通道已打开")
                         sendDc(ch, "cam:1") // 告诉网页“有画面”，网页才会正常显示
@@ -564,6 +567,11 @@ class RtcSession(
                     if (msg.startsWith("rc:")) {
                         try { ControlHandler.init(ctx.applicationContext) } catch (_: Throwable) {}
                         ControlHandler.onMessage(msg) { r -> sendDc(ch, r) }
+                    }
+                    if (msg.startsWith("mk:")) {
+                        if (!st.active) return
+                        try { MarkOverlay.ensure(ctx.applicationContext) } catch (_: Throwable) {}
+                        MarkOverlay.onMark(msg)
                     }
                 }
             })

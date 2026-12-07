@@ -43,6 +43,13 @@ class MainActivity : Activity() {
                 try { a.refreshLiveSwitchesFromPrefs() } catch (_: Throwable) {}
             }
         }
+        @JvmStatic
+        fun notifySchedUiChanged() {
+            val a = liveUi?.get() ?: return
+            a.runOnUiThread {
+                try { a.refreshSchedUiFromPrefs() } catch (_: Throwable) {}
+            }
+        }
     }
     private val REQ_CAPTURE = 1001
     private val REQ_NOTI = 1002
@@ -56,6 +63,10 @@ class MainActivity : Activity() {
     private lateinit var tvLog: TextView
     private var cbLiveHold: android.widget.CheckBox? = null
     private var cbLiveCpuBox: android.widget.CheckBox? = null
+    private var cbSchedBox: android.widget.CheckBox? = null
+    private var etSchedHours: EditText? = null
+    private var etSchedIdleBox: EditText? = null
+    @Volatile private var suppressSchedCb = false
     private lateinit var scroll: ScrollView
     private lateinit var tvStatus: TextView
     private lateinit var btnPrepA: Button
@@ -142,12 +153,18 @@ class MainActivity : Activity() {
         row.addView(button("停止") { startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP)) })
         row.addView(button("复制日志") {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val sched = try { SchedLog.dump(this) } catch (_: Throwable) { "" }
             val mem = try { Logx.all() } catch (_: Throwable) { "" }
             val disk = try { PollDiag.tail(300) } catch (_: Throwable) { "" }
-            val text = if (disk.isNotEmpty()) {
-                mem + "\n---- 以下是落盘的轮询诊断（进程重启也不丢）----\n" + disk
-            } else mem
-            cm.setPrimaryClip(ClipData.newPlainText("log", text))
+            val sb = StringBuilder()
+            if (sched.isNotEmpty()) {
+                sb.append("==== 定时记录 ====\n").append(sched).append("\n")
+            }
+            sb.append(mem)
+            if (disk.isNotEmpty()) {
+                sb.append("\n---- 以下是落盘的轮询诊断（进程重启也不丢）----\n").append(disk)
+            }
+            cm.setPrimaryClip(ClipData.newPlainText("log", sb.toString()))
             Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
         })
         root.addView(row)
@@ -300,6 +317,53 @@ class MainActivity : Activity() {
             if (suppressLiveCb) return@setOnCheckedChangeListener
             appPrefs.edit().putBoolean(DeviceReg.KEY_LIVE_CPU, on).apply()
             Logx.add(if (on) "保持CPU唤醒：开" else "保持CPU唤醒：关")
+        }
+
+        val cbSched = CheckBox(this)
+        cbSched.text = "定时启动"
+        cbSched.isChecked = ScheduleHelper.isOn(this)
+        cbSchedBox = cbSched
+        root.addView(cbSched)
+        val tipSched = TextView(this)
+        tipSched.text = "开启后软件不常驻，只在定时启动的几分钟里工作；其余时间无法被远程唤醒，也收不到消息提醒"
+        tipSched.textSize = 11f
+        root.addView(tipSched)
+        val etSchedH = field("定时间隔（小时，1～12，默认4）", false)
+        etSchedH.inputType = InputType.TYPE_CLASS_NUMBER
+        etSchedH.setText(ScheduleHelper.hours(this).toString())
+        etSchedHours = etSchedH
+        root.addView(etSchedH)
+        val etSchedIdle = field("无事件自动关闭（分钟，2～30，默认5）", false)
+        etSchedIdle.inputType = InputType.TYPE_CLASS_NUMBER
+        etSchedIdle.setText(ScheduleHelper.idleMin(this).toString())
+        etSchedIdleBox = etSchedIdle
+        root.addView(etSchedIdle)
+        val tvSchedSummary = TextView(this)
+        tvSchedSummary.textSize = 11f
+        tvSchedSummaryRef = tvSchedSummary
+        try {
+            val (a, b, c) = SchedLog.summaryLines(this)
+            tvSchedSummary.text = "$a\n$b\n$c"
+        } catch (_: Throwable) {
+            tvSchedSummary.text = "上次启动：无\n上次自动关闭：无\n下次闹钟：未知"
+        }
+        root.addView(tvSchedSummary)
+        cbSched.setOnCheckedChangeListener { _, on ->
+            if (suppressSchedCb) return@setOnCheckedChangeListener
+            val h = etSchedH.text?.toString()?.toIntOrNull() ?: 4
+            val idle = etSchedIdle.text?.toString()?.toIntOrNull() ?: 5
+            ScheduleHelper.setHours(this, h)
+            ScheduleHelper.setIdleMin(this, idle)
+            ScheduleHelper.setOn(this, on)
+            Logx.add(if (on) "定时启动：开 间隔=${ScheduleHelper.hours(this)}h 空闲=${ScheduleHelper.idleMin(this)}m" else "定时启动：关")
+            if (on) {
+                try {
+                    android.app.AlertDialog.Builder(this)
+                        .setMessage("建议在系统设置里允许本应用「自启动」，否则部分机型到点可能无法拉起。")
+                        .setPositiveButton("知道了", null)
+                        .show()
+                } catch (_: Throwable) {}
+            }
         }
 
         val pinTip = TextView(this)
@@ -473,6 +537,10 @@ class MainActivity : Activity() {
         super.onResume()
         liveUi = java.lang.ref.WeakReference(this)
         visible = true
+        try {
+            if (ScheduleHelper.isOn(this)) ScheduleHelper.scheduleNext(this)
+            PollService.noteUserPresent()
+        } catch (_: Throwable) {}
         ControlHandler.addStateListener(stateListener)
         refreshPrepChecklist()
         maybeBackAfterWake("onResume")
@@ -524,6 +592,27 @@ class MainActivity : Activity() {
     }
 
     @Volatile private var suppressLiveCb = false
+
+    private var tvSchedSummaryRef: TextView? = null
+
+    private fun refreshSchedUiFromPrefs() {
+        try {
+            suppressSchedCb = true
+            try {
+                cbSchedBox?.isChecked = ScheduleHelper.isOn(this)
+                etSchedHours?.setText(ScheduleHelper.hours(this).toString())
+                etSchedIdleBox?.setText(ScheduleHelper.idleMin(this).toString())
+            } finally {
+                suppressSchedCb = false
+            }
+            try {
+                val (a, b, c) = SchedLog.summaryLines(this)
+                tvSchedSummaryRef?.text = "$a\n$b\n$c"
+            } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+            suppressSchedCb = false
+        }
+    }
 
     private fun refreshLiveSwitchesFromPrefs() {
         try {

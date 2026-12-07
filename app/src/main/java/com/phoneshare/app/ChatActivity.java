@@ -320,6 +320,7 @@ public class ChatActivity extends Activity {
 
     @Override
     protected void onResume() {
+        try { PollService.noteUserPresent(); } catch (Throwable ignored) {}
         super.onResume();
         resumed = true;
         Notifier.cancelCall(this); // 回到软件，来电界面已在网页里，停掉通知铃声

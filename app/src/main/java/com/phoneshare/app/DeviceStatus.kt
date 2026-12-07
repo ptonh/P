@@ -127,6 +127,12 @@ object DeviceStatus {
         val parts = ArrayList<String>(16)
         parts.add("n=" + netType(ctx))
         parts.add("r=" + liveLevel(ctx))
+        parts.add("m=" + if (PollService.isScheduledMode()) "1" else "0")
+        try {
+            if (ScheduleHelper.isOn(ctx)) {
+                parts.add("sh=" + ScheduleHelper.hours(ctx))
+            }
+        } catch (_: Throwable) {}
         val (d, u) = speeds()
         parts.add("d=$d")
         parts.add("u=$u")
