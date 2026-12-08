@@ -4,9 +4,10 @@ import android.content.Context
 
 /**
  * 解析 x-wake 响应头并触发 RemoteWake。
- * 格式：room(32hex).seconds.dev[.quality[.mode]]
+ * 格式：room(32hex).seconds.dev[.quality[.mode.cp]]
  * quality 可选，只认 0/1/2；缺失、"-" 或非法当作未指定。
  * mode 可选：a = 远程语音，v = 远程视频；没有就是共享屏幕（和以前一样）。
+ * cp 只在有 mode 时才有，格式「facing+fps」，例如 "f30"（前置 30 帧）、"b60"（后置 60 帧）。
  * pin 可选：端到端解密后的 6 位 PIN（仅本次解锁用）。
  */
 object WakeHandler {
@@ -20,7 +21,7 @@ object WakeHandler {
         if (value.isNullOrBlank()) return
         val raw = value.trim()
         val parts = raw.split('.')
-        if (parts.size < 3 || parts.size > 5) {
+        if (parts.size < 3 || parts.size > 6) {
             RemoteLog.line(ctx, "x-wake 格式不对")
             return
         }
@@ -46,12 +47,23 @@ object WakeHandler {
             if (seg == "0" || seg == "1" || seg == "2") q = seg.toInt()
         }
         var mode = ""
-        if (parts.size == 5) {
+        if (parts.size >= 5) {
             val m = parts[4].trim()
             if (m == "a" || m == "v") mode = m
         }
+        var fps = 30
+        var facing = "front"
+        if (mode.isNotEmpty() && parts.size == 6) {
+            val cp = parts[5].trim()
+            if (cp.length >= 2) {
+                val fc = cp[0]
+                if (fc == 'b') facing = "back"
+                val n = cp.substring(1).toIntOrNull()
+                if (n == 30 || n == 45 || n == 60) fps = n
+            }
+        }
         if (isDone(ctx, room)) return
-        val accepted = RemoteWake.run(ctx, room, "x-wake", q, pin, mode)
+        val accepted = RemoteWake.run(ctx, room, "x-wake", q, pin, mode, fps, facing)
         if (accepted) {
             markDone(ctx, room)
             val t = System.currentTimeMillis()

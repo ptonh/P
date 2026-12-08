@@ -240,12 +240,16 @@ class ShareService : Service() {
             return START_NOT_STICKY
         }
         acquireWake()
+        val fpsIn = intent.getIntExtra("fps", 30)
+        val facingIn = if (intent.getStringExtra("facing") == "back") "back" else "front"
         val cfg = Cfg(
             base = intent.getStringExtra("base") ?: "",
             auth = intent.getStringExtra("auth") ?: "",
             room = intent.getStringExtra("room") ?: "",
             shortSide = intent.getIntExtra("short", 720),
-            maxKbps = intent.getIntExtra("kbps", 2500)
+            maxKbps = intent.getIntExtra("kbps", 2500),
+            fps = if (fpsIn == 30 || fpsIn == 45 || fpsIn == 60) fpsIn else 30,
+            facing = facingIn
         )
         running = true
         currentRoom = cfg.room

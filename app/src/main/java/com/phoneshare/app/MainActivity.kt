@@ -87,6 +87,8 @@ class MainActivity : Activity() {
     private var pendingWakeQ = -1
     /** 远程唤醒带来的通话模式：0 = 共享屏幕；1 = 语音；2 = 视频 */
     private var pendingCallMode = 0
+    private var pendingFps = 30
+    private var pendingFacing = "front"
     private val stateListener: (String) -> Unit = { _ -> runOnUiThread { updateStatus() } }
 
     // 清晰度：短边像素（0 = 原始）、码率上限 kbps
@@ -551,18 +553,24 @@ class MainActivity : Activity() {
         val room = intent.getStringExtra("wake_room") ?: ""
         val wq = intent.getIntExtra("wake_q", -1)
         val wm = intent.getStringExtra("wake_mode") ?: ""
+        val wfps = intent.getIntExtra("wake_fps", 30)
+        val wfacing = intent.getStringExtra("wake_facing") ?: "front"
         // 立刻清掉，避免从最近任务重开或旋转时再次自动共享
         if (auto || room.isNotEmpty() || intent.hasExtra("wake_q")) {
             intent.removeExtra("auto")
             intent.removeExtra("wake_room")
             intent.removeExtra("wake_q")
             intent.removeExtra("wake_mode")
+            intent.removeExtra("wake_fps")
+            intent.removeExtra("wake_facing")
             setIntent(intent)
         }
         if (!auto || room.isEmpty()) return
         autoMode = true
         pendingWakeQ = if (wq in 0..2) wq else -1
         pendingCallMode = when (wm) { "a" -> 1; "v" -> 2; else -> 0 }
+        pendingFps = if (wfps == 30 || wfps == 45 || wfps == 60) wfps else 30
+        pendingFacing = if (wfacing == "back") "back" else "front"
         RemoteLog.line(this, "MainActivity auto room=${room.take(10)}…")
         // 读已存 cfg；为空时回退 app_prefs.video_url
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
@@ -666,6 +674,8 @@ class MainActivity : Activity() {
             .putExtra("short", qualityShort[q])
             .putExtra("kbps", qualityKbps[q])
             .putExtra("video", video)
+            .putExtra("fps", pendingFps)
+            .putExtra("facing", pendingFacing)
         Logx.add("开始" + (if (video) "视频" else "语音") + "通话：房间「" + pendingRoom + "」（唤醒）")
         startForegroundService(svc)
         backAfterWake = true

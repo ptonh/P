@@ -25,7 +25,7 @@ object RemoteWake {
     /**
      * @return true 已接手（后台线程会跑完）；false 单飞中被丢弃。
      */
-    fun run(ctx: Context, room: String, reason: String, quality: Int = -1, pin: String? = null, mode: String = ""): Boolean {
+    fun run(ctx: Context, room: String, reason: String, quality: Int = -1, pin: String? = null, mode: String = "", fps: Int = 30, facing: String = "front"): Boolean {
         val app = ctx.applicationContext
         if (!DeviceReg.isWakeAllowed(app)) {
             RemoteLog.line(app, "远程唤醒开关未开")
@@ -41,7 +41,7 @@ object RemoteWake {
         }
         Thread({
             try {
-                doRun(app, room, reason, quality, pin, mode)
+                doRun(app, room, reason, quality, pin, mode, fps, facing)
             } catch (e: Throwable) {
                 RemoteLog.line(app, "异常 ${e.javaClass.simpleName}")
                 report(app, -1, "异常")
@@ -52,18 +52,20 @@ object RemoteWake {
         return true
     }
 
-    private fun doRun(ctx: Context, room: String, reason: String, quality: Int, pin: String?, mode: String) {
+    private fun doRun(ctx: Context, room: String, reason: String, quality: Int, pin: String?, mode: String, fps: Int, facing: String) {
         val t0 = SystemClock.elapsedRealtime()
         RemoteLog.line(ctx, "开始 reason=$reason room=${room.take(8)}…")
 
         // 1 前置
-        if (!ControlHandler.serviceEnabled()) {
-            report(ctx, 1, "无障碍未开启")
-            notifyA11yOff(ctx, room)
-            return
-        }
         val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val locked = try { km.isKeyguardLocked } catch (_: Throwable) { false }
+        // 共享屏幕要点录屏弹窗，必须有无障碍；语音 / 视频不需要控制权限，
+        // 只有手机锁着、要靠无障碍输 PIN 解锁时才需要
+        if (!ControlHandler.serviceEnabled() && (mode.isEmpty() || locked)) {
+            report(ctx, 1, if (mode.isEmpty()) "无障碍未开启" else "锁着且无障碍未开启，无法解锁")
+            if (mode.isEmpty()) notifyA11yOff(ctx, room)
+            return
+        }
         if (locked && !PinStore.has(ctx) && pin.isNullOrEmpty()) {
             report(ctx, 1, "锁着但未设置PIN"); return
         }
@@ -89,7 +91,11 @@ object RemoteWake {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             i.putExtra("wake_room", room)
             i.putExtra("auto", true)
-            if (mode.isNotEmpty()) i.putExtra("wake_mode", mode)
+            if (mode.isNotEmpty()) {
+                i.putExtra("wake_mode", mode)
+                i.putExtra("wake_fps", fps)
+                i.putExtra("wake_facing", facing)
+            }
             if (quality in 0..2) i.putExtra("wake_q", quality)
             ctx.startActivity(i)
             RemoteLog.line(ctx, "已拉起 MainActivity")

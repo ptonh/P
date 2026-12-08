@@ -4,13 +4,15 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
-/** 配置：网址、密钥、房间、清晰度（短边像素，0 = 原始）、码率上限（kbps） */
+/** 配置：网址、密钥、房间、清晰度（短边像素，0 = 原始）、码率上限（kbps）；fps / facing 只有语音视频通话用，共享屏幕不读 */
 data class Cfg(
     val base: String,
     val auth: String,
     val room: String,
     val shortSide: Int,
-    val maxKbps: Int
+    val maxKbps: Int,
+    val fps: Int = 30,
+    val facing: String = "front" // "front" | "back"，只对视频通话的摄像头生效
 )
 
 object Http {

@@ -273,7 +273,9 @@ class RtcSession(
         try {
             val en = Camera2Enumerator(ctx.applicationContext)
             val names = en.deviceNames
-            val name = names.firstOrNull { en.isFrontFacing(it) } ?: names.firstOrNull()
+            val wantBack = cfg.facing == "back"
+            val name = names.firstOrNull { if (wantBack) en.isBackFacing(it) else en.isFrontFacing(it) }
+                ?: names.firstOrNull { en.isFrontFacing(it) } ?: names.firstOrNull()
             if (name == null) {
                 Logx.add("没有可用的摄像头，改为只有语音")
                 return
@@ -291,14 +293,15 @@ class RtcSession(
             val hh = if (cfg.shortSide in 360..1080) cfg.shortSide else 720
             var ww = hh * 16 / 9
             ww -= ww % 2
-            cap.startCapture(ww, hh, FPS)
+            val fps = if (cfg.fps in 15..60) cfg.fps else FPS
+            cap.startCapture(ww, hh, fps)
             capturer = cap
             capW = ww
             capH = hh
             val tr = f.createVideoTrack("cam0", src)
             tr.setEnabled(true)
             track = tr
-            Logx.add("摄像头采集已开始：" + ww + "×" + hh + " @" + FPS + "fps，码率上限 " + cfg.maxKbps + " kbps")
+            Logx.add("摄像头采集已开始（" + (if (wantBack) "后置" else "前置") + "）：" + ww + "×" + hh + " @" + fps + "fps，码率上限 " + cfg.maxKbps + " kbps")
         } catch (e: Throwable) {
             Logx.add("摄像头打开失败，改为只有语音: " + e.message)
             try { capturer?.stopCapture() } catch (_: Throwable) {}
