@@ -9,7 +9,13 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import org.json.JSONArray
 import org.json.JSONObject
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.Camera2Enumerator
 import org.webrtc.DataChannel
+import org.webrtc.MediaStreamTrack
+import org.webrtc.VideoCapturer
+import org.webrtc.audio.JavaAudioDeviceModule
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
@@ -41,13 +47,18 @@ import java.util.concurrent.TimeUnit
 class RtcSession(
     private val ctx: Context,
     private val cfg: Cfg,
-    private val projData: Intent,
+    private val projData: Intent?,
     private val stopWhenPeerLeft: Boolean = false,
     private val onViewer: ((Boolean) -> Unit)? = null,
+    /** 0 = 共享屏幕；1 = 语音（麦克风）；2 = 视频（麦克风 + 摄像头）。语音和视频只差有没有摄像头。 */
+    private val callMode: Int = MODE_SCREEN,
     private val onFinished: (String) -> Unit
 ) {
     companion object {
         const val FPS = 30
+        const val MODE_SCREEN = 0
+        const val MODE_VOICE = 1
+        const val MODE_VIDEO = 2
         @Volatile
         private var factoryInited = false
         @Volatile
@@ -84,7 +95,10 @@ class RtcSession(
     // 整个共享期间一直存在的媒体对象
     private var egl: EglBase? = null
     private var factory: PeerConnectionFactory? = null
-    private var capturer: ScreenCapturerAndroid? = null
+    private var capturer: VideoCapturer? = null
+    private var audioModule: JavaAudioDeviceModule? = null
+    private var audioSource: AudioSource? = null
+    private var audioTrack: AudioTrack? = null
     private var helper: SurfaceTextureHelper? = null
     private var source: VideoSource? = null
     private var track: VideoTrack? = null
@@ -185,11 +199,24 @@ class RtcSession(
         egl = eglBase
         val enc = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
         val dec = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
-        val f = PeerConnectionFactory.builder()
+        val fb = PeerConnectionFactory.builder()
             .setVideoEncoderFactory(enc)
             .setVideoDecoderFactory(dec)
-            .createPeerConnectionFactory()
+        if (callMode != MODE_SCREEN) {
+            // 通话：要采集麦克风、播放对方的声音（原生会自动播放收到的音频轨道）
+            val adm = JavaAudioDeviceModule.builder(ctx.applicationContext)
+                .setUseHardwareAcousticEchoCanceler(true)
+                .setUseHardwareNoiseSuppressor(true)
+                .createAudioDeviceModule()
+            audioModule = adm
+            fb.setAudioDeviceModule(adm)
+        }
+        val f = fb.createPeerConnectionFactory()
         factory = f
+        if (callMode != MODE_SCREEN) {
+            initCallMedia(f, eglBase)
+            return
+        }
         val src = f.createVideoSource(true)
         source = src
         val h = SurfaceTextureHelper.create("ScreenCap", eglBase.eglBaseContext)
@@ -221,7 +248,7 @@ class RtcSession(
                 stop("系统停止了屏幕采集")
             }
         }
-        val cap = ScreenCapturerAndroid(projData, cb)
+        val cap = ScreenCapturerAndroid(projData ?: throw RuntimeException("缺少屏幕共享授权"), cb)
         capturer = cap
         cap.initialize(h, ctx.applicationContext, src.capturerObserver)
         val size = captureSize()
@@ -232,6 +259,53 @@ class RtcSession(
         tr.setEnabled(true)
         track = tr
         Logx.add("屏幕采集已开始：" + capW + "×" + capH + " @" + FPS + "fps，码率上限 " + cfg.maxKbps + " kbps")
+    }
+
+    /** 通话媒体：麦克风必有；视频再加摄像头（打不开就退回只有语音）。 */
+    private fun initCallMedia(f: PeerConnectionFactory, eglBase: EglBase) {
+        val asrc = f.createAudioSource(MediaConstraints())
+        audioSource = asrc
+        val at = f.createAudioTrack("mic0", asrc)
+        at.setEnabled(true)
+        audioTrack = at
+        Logx.add("麦克风采集已准备（" + (if (callMode == MODE_VIDEO) "视频" else "语音") + "通话）")
+        if (callMode != MODE_VIDEO) return
+        try {
+            val en = Camera2Enumerator(ctx.applicationContext)
+            val names = en.deviceNames
+            val name = names.firstOrNull { en.isFrontFacing(it) } ?: names.firstOrNull()
+            if (name == null) {
+                Logx.add("没有可用的摄像头，改为只有语音")
+                return
+            }
+            val cap = en.createCapturer(name, null)
+            if (cap == null) {
+                Logx.add("摄像头打开失败（创建采集器为空），改为只有语音")
+                return
+            }
+            val h = SurfaceTextureHelper.create("CamCap", eglBase.eglBaseContext)
+            helper = h
+            val src = f.createVideoSource(false)
+            source = src
+            cap.initialize(h, ctx.applicationContext, src.capturerObserver)
+            val hh = if (cfg.shortSide in 360..1080) cfg.shortSide else 720
+            var ww = hh * 16 / 9
+            ww -= ww % 2
+            cap.startCapture(ww, hh, FPS)
+            capturer = cap
+            capW = ww
+            capH = hh
+            val tr = f.createVideoTrack("cam0", src)
+            tr.setEnabled(true)
+            track = tr
+            Logx.add("摄像头采集已开始：" + ww + "×" + hh + " @" + FPS + "fps，码率上限 " + cfg.maxKbps + " kbps")
+        } catch (e: Throwable) {
+            Logx.add("摄像头打开失败，改为只有语音: " + e.message)
+            try { capturer?.stopCapture() } catch (_: Throwable) {}
+            try { capturer?.dispose() } catch (_: Throwable) {}
+            capturer = null
+            track = null
+        }
     }
 
     private fun checkOrientation() {
@@ -256,7 +330,10 @@ class RtcSession(
         try { track?.dispose() } catch (e: Throwable) {}
         try { source?.dispose() } catch (e: Throwable) {}
         try { helper?.dispose() } catch (e: Throwable) {}
+        try { audioTrack?.dispose() } catch (e: Throwable) {}
+        try { audioSource?.dispose() } catch (e: Throwable) {}
         try { factory?.dispose() } catch (e: Throwable) {}
+        try { audioModule?.release() } catch (e: Throwable) {}
         try { egl?.release() } catch (e: Throwable) {}
     }
 
@@ -486,7 +563,8 @@ class RtcSession(
             }
             joined = true
             Logx.add("已创建房间「" + cfg.room + "」，等待网页加入…")
-            pairCode = ControlHandler.onSessionStart()
+            // 通话模式不开放远程控制：不生成配对码，也不处理 rc: / mk: 消息
+            pairCode = if (callMode == MODE_SCREEN) ControlHandler.onSessionStart() else ""
 
             val obs = object : PeerConnection.Observer {
                 override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
@@ -529,11 +607,33 @@ class RtcSession(
             val p = factory!!.createPeerConnection(rtcCfg, obs) ?: return "创建连接失败"
             pc = p
 
-            // 只发送屏幕画面，不接收对方的画面
-            val sender = p.addTrack(track, listOf("screen"))
-            for (t in p.transceivers) {
-                if (t.sender.id() == sender.id()) {
-                    t.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)
+            // 屏幕共享：只发送屏幕画面，不接收对方的画面
+            // 通话：麦克风收发（对方声音自动播放）；有摄像头就只发不收画面，没有就留一个不用的视频位
+            var sender: RtpSender? = null
+            if (callMode == MODE_SCREEN) {
+                val s0 = p.addTrack(track, listOf("screen"))
+                for (t in p.transceivers) {
+                    if (t.sender.id() == s0.id()) {
+                        t.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)
+                    }
+                }
+                sender = s0
+            } else {
+                p.addTrack(audioTrack, listOf("call"))
+                val vt = track
+                if (vt != null) {
+                    val s0 = p.addTrack(vt, listOf("call"))
+                    for (t in p.transceivers) {
+                        if (t.sender.id() == s0.id()) {
+                            t.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_ONLY)
+                        }
+                    }
+                    sender = s0
+                } else {
+                    p.addTransceiver(
+                        MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+                        RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.INACTIVE)
+                    )
                 }
             }
 
@@ -552,8 +652,9 @@ class RtcSession(
                         st.active = true
                         st.lastRx = System.currentTimeMillis()
                         Logx.add("控制通道已打开")
-                        sendDc(ch, "cam:1") // 告诉网页“有画面”，网页才会正常显示
-                        sendScr()
+                        // 告诉网页“有画面”，网页才会正常显示；语音（或摄像头没开起来）发 cam:0，网页显示“对方没开摄像头”
+                        sendDc(ch, if (callMode == MODE_SCREEN || track != null) "cam:1" else "cam:0")
+                        if (callMode == MODE_SCREEN) sendScr()
                     }
                 }
                 override fun onMessage(b: DataChannel.Buffer?) {
@@ -564,11 +665,11 @@ class RtcSession(
                     st.lastRx = System.currentTimeMillis()
                     if (msg == "bye") st.peerBye = true
                     if (msg == "away") st.peerAway = true
-                    if (msg.startsWith("rc:")) {
+                    if (callMode == MODE_SCREEN && msg.startsWith("rc:")) {
                         try { ControlHandler.init(ctx.applicationContext) } catch (_: Throwable) {}
                         ControlHandler.onMessage(msg) { r -> sendDc(ch, r) }
                     }
-                    if (msg.startsWith("mk:")) {
+                    if (callMode == MODE_SCREEN && msg.startsWith("mk:")) {
                         if (!st.active) return
                         try { MarkOverlay.ensure(ctx.applicationContext) } catch (_: Throwable) {}
                         MarkOverlay.onMark(msg)
@@ -578,7 +679,8 @@ class RtcSession(
 
             val offer = createOffer(p)
             setSdp(true, p, offer)
-            tuneSender(sender)
+            val tunedSender = sender
+            if (tunedSender != null) tuneSender(tunedSender)
 
             // 等候选收集（有中继候选后再等 1.2 秒就够，最多 4 秒）
             val t0 = System.currentTimeMillis()
@@ -651,7 +753,7 @@ class RtcSession(
 
                 if (now - lastSizeChk >= 1000) {
                     lastSizeChk = now
-                    checkOrientation()
+                    if (callMode == MODE_SCREEN) checkOrientation()
                 }
 
                 if (everConnected && now - lastStats >= 10000) {
@@ -700,7 +802,7 @@ class RtcSession(
             }
             return finishReason ?: "已结束"
         } finally {
-            ControlHandler.onSessionEnd()
+            if (callMode == MODE_SCREEN) ControlHandler.onSessionEnd()
             pairCode = ""
             try {
                 if (closed && chan != null) {

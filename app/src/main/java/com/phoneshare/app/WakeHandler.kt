@@ -4,8 +4,9 @@ import android.content.Context
 
 /**
  * 解析 x-wake 响应头并触发 RemoteWake。
- * 格式：room(32hex).seconds.dev[.quality]
- * quality 可选，只认 0/1/2；缺失或非法当作未指定。
+ * 格式：room(32hex).seconds.dev[.quality[.mode]]
+ * quality 可选，只认 0/1/2；缺失、"-" 或非法当作未指定。
+ * mode 可选：a = 远程语音，v = 远程视频；没有就是共享屏幕（和以前一样）。
  * pin 可选：端到端解密后的 6 位 PIN（仅本次解锁用）。
  */
 object WakeHandler {
@@ -19,7 +20,7 @@ object WakeHandler {
         if (value.isNullOrBlank()) return
         val raw = value.trim()
         val parts = raw.split('.')
-        if (parts.size < 3 || parts.size > 4) {
+        if (parts.size < 3 || parts.size > 5) {
             RemoteLog.line(ctx, "x-wake 格式不对")
             return
         }
@@ -40,16 +41,21 @@ object WakeHandler {
             return
         }
         var q = -1
-        if (parts.size == 4) {
+        if (parts.size >= 4) {
             val seg = parts[3].trim()
             if (seg == "0" || seg == "1" || seg == "2") q = seg.toInt()
         }
+        var mode = ""
+        if (parts.size == 5) {
+            val m = parts[4].trim()
+            if (m == "a" || m == "v") mode = m
+        }
         if (isDone(ctx, room)) return
-        val accepted = RemoteWake.run(ctx, room, "x-wake", q, pin)
+        val accepted = RemoteWake.run(ctx, room, "x-wake", q, pin, mode)
         if (accepted) {
             markDone(ctx, room)
             val t = System.currentTimeMillis()
-            RemoteLog.line(ctx, "x-wake 接受 room=${room.take(8)}… remain=${remain}s q=$q t=$t")
+            RemoteLog.line(ctx, "x-wake 接受 room=${room.take(8)}… remain=${remain}s q=$q mode=${if (mode.isEmpty()) "共享" else mode} t=$t")
             Logx.add("PollService 读到有效 x-wake 的时间 t=$t")
         } else {
             if (!pin.isNullOrEmpty()) {

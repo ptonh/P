@@ -31,6 +31,8 @@ class ShareService : Service() {
         const val ACTION_REVOKE = "com.phoneshare.app.REVOKE"
         const val ACTION_NATIVE = "com.phoneshare.app.NATIVE"
         const val ACTION_REFRESH = "com.phoneshare.app.REFRESH"
+        /** 远程语音 / 视频通话（不需要录屏授权）。extras：base / auth / room / short / kbps / video */
+        const val ACTION_CALL = "com.phoneshare.app.CALL"
         private const val CHANNEL_ID = "share"
         private const val NOTI_ID = 1
         @Volatile
@@ -60,6 +62,10 @@ class ShareService : Service() {
     private var session: RtcSession? = null
     private var nativeMode = false
     private var startedByWake = false
+    /** 0 = 屏幕共享；1 = 语音；2 = 视频（只影响通知文字） */
+    private var callModeNow = 0
+    private var savedAudioMode = -1
+    private var savedSpeaker = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
     private var keepScreenView: View? = null
@@ -116,6 +122,8 @@ class ShareService : Service() {
             }
             return START_NOT_STICKY
         }
+
+        if (intent?.action == ACTION_CALL) return startCall(intent ?: return START_NOT_STICKY)
 
         val isNative = intent?.action == ACTION_NATIVE
         if (!startFg(isNative)) {
@@ -217,7 +225,110 @@ class ShareService : Service() {
         return START_NOT_STICKY
     }
 
+    /** 远程语音 / 视频：界面可见时由 MainActivity 启动；不需要录屏授权，前台服务类型只用麦克风（视频再加摄像头）。 */
+    private fun startCall(intent: Intent): Int {
+        val video = intent.getBooleanExtra("video", false)
+        callModeNow = if (video) 2 else 1
+        if (!startFgCall(video)) {
+            Logx.add("ShareService: 通话无法进入前台，放弃启动")
+            callModeNow = 0
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (session != null || nativeMode) {
+            Logx.add("已经在共享或通话中")
+            return START_NOT_STICKY
+        }
+        acquireWake()
+        val cfg = Cfg(
+            base = intent.getStringExtra("base") ?: "",
+            auth = intent.getStringExtra("auth") ?: "",
+            room = intent.getStringExtra("room") ?: "",
+            shortSide = intent.getIntExtra("short", 720),
+            maxKbps = intent.getIntExtra("kbps", 2500)
+        )
+        running = true
+        currentRoom = cfg.room
+        setCallAudio(true)
+        val s = RtcSession(
+            applicationContext, cfg, null,
+            stopWhenPeerLeft = true,
+            onViewer = null,
+            callMode = if (video) RtcSession.MODE_VIDEO else RtcSession.MODE_VOICE
+        ) { reason ->
+            Logx.add("通话结束：" + reason)
+            handler.post {
+                running = false
+                currentRoom = ""
+                session = null
+                callModeNow = 0
+                setCallAudio(false)
+                try { wakeLock?.release() } catch (_: Throwable) {}
+                wakeLock = null
+                stopForegroundCompat()
+                stopSelf()
+            }
+        }
+        session = s
+        s.start()
+        return START_NOT_STICKY
+    }
+
+    private fun startFgCall(video: Boolean): Boolean {
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, "屏幕共享", NotificationManager.IMPORTANCE_LOW))
+            }
+        } catch (_: Throwable) {}
+        val n = try { buildNotification(false) } catch (e: Throwable) {
+            Logx.add("ShareService buildNotification 失败: " + e.message)
+            return false
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (video && checkSelfPermission(android.Manifest.permission.CAMERA) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                }
+                startForeground(NOTI_ID, n, type)
+            } else {
+                startForeground(NOTI_ID, n)
+            }
+            true
+        } catch (e: Throwable) {
+            Logx.add("ShareService 通话 startForeground 失败: " + e.message)
+            false
+        }
+    }
+
+    /** 通话期间：通信模式 + 扬声器；结束后恢复。 */
+    private fun setCallAudio(on: Boolean) {
+        try {
+            val am = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+            if (on) {
+                savedAudioMode = am.mode
+                @Suppress("DEPRECATION")
+                savedSpeaker = am.isSpeakerphoneOn
+                am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = true
+            } else if (savedAudioMode >= 0) {
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = savedSpeaker
+                am.mode = savedAudioMode
+                savedAudioMode = -1
+            }
+        } catch (e: Throwable) {
+            Logx.add("设置通话音频失败: " + e.message)
+        }
+    }
+
     override fun onDestroy() {
+        setCallAudio(false)
+        callModeNow = 0
         ControlHandler.removeStateListener(stateListener)
         if (nativeMode) {
             try { NativeShare.stop("system", notifyService = false) } catch (_: Throwable) {}
@@ -330,20 +441,21 @@ class ShareService : Service() {
             Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel), "停止共享", pi
         ).build()
         val code = try { NativeShare.pairCode } catch (_: Throwable) { "" }
-        val title = when {
+        val callLabel = if (callModeNow == 2) "视频通话中" else "语音通话中"
+        val title = if (callModeNow != 0) callLabel else when {
             granted -> "屏幕共享中 · 对方可控制"
             code.isNotEmpty() -> "屏幕共享中 · 配对码 $code"
             else -> "屏幕共享中"
         }
-        val text = when {
+        val text = if (callModeNow != 0) "本机正在被远程通话，点「停止共享」可挂断" else when {
             granted -> "点「撤销控制」可取消对方操作权限"
             code.isNotEmpty() -> "把配对码告诉对方以开启控制（勿截图发群）"
             else -> "正在共享屏幕画面"
         }
         val publicN = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_share)
-            .setContentTitle("屏幕共享中")
-            .setContentText("正在共享屏幕画面")
+            .setContentTitle(if (callModeNow != 0) callLabel else "屏幕共享中")
+            .setContentText(if (callModeNow != 0) "正在远程通话" else "正在共享屏幕画面")
             .setContentIntent(openPi)
             .setOngoing(true)
             .build()

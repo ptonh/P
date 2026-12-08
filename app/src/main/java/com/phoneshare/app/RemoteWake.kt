@@ -25,10 +25,14 @@ object RemoteWake {
     /**
      * @return true 已接手（后台线程会跑完）；false 单飞中被丢弃。
      */
-    fun run(ctx: Context, room: String, reason: String, quality: Int = -1, pin: String? = null): Boolean {
+    fun run(ctx: Context, room: String, reason: String, quality: Int = -1, pin: String? = null, mode: String = ""): Boolean {
         val app = ctx.applicationContext
         if (!DeviceReg.isWakeAllowed(app)) {
             RemoteLog.line(app, "远程唤醒开关未开")
+            return false
+        }
+        if (mode.isNotEmpty() && !DeviceReg.isCallAllowed(app)) {
+            RemoteLog.line(app, "远程语音/视频开关未开，忽略 mode=$mode")
             return false
         }
         if (!flying.compareAndSet(false, true)) {
@@ -37,7 +41,7 @@ object RemoteWake {
         }
         Thread({
             try {
-                doRun(app, room, reason, quality, pin)
+                doRun(app, room, reason, quality, pin, mode)
             } catch (e: Throwable) {
                 RemoteLog.line(app, "异常 ${e.javaClass.simpleName}")
                 report(app, -1, "异常")
@@ -48,7 +52,7 @@ object RemoteWake {
         return true
     }
 
-    private fun doRun(ctx: Context, room: String, reason: String, quality: Int, pin: String?) {
+    private fun doRun(ctx: Context, room: String, reason: String, quality: Int, pin: String?, mode: String) {
         val t0 = SystemClock.elapsedRealtime()
         RemoteLog.line(ctx, "开始 reason=$reason room=${room.take(8)}…")
 
@@ -85,11 +89,26 @@ object RemoteWake {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             i.putExtra("wake_room", room)
             i.putExtra("auto", true)
+            if (mode.isNotEmpty()) i.putExtra("wake_mode", mode)
             if (quality in 0..2) i.putExtra("wake_q", quality)
             ctx.startActivity(i)
             RemoteLog.line(ctx, "已拉起 MainActivity")
         } catch (e: Throwable) {
             report(ctx, 4, "拉起失败 ${e.javaClass.simpleName}"); return
+        }
+
+        // 语音 / 视频：不需要录屏授权，跳过点弹窗，只等 ShareService 的通话起来
+        if (mode.isNotEmpty()) {
+            val dc = SystemClock.elapsedRealtime() + 15_000L
+            while (SystemClock.elapsedRealtime() < dc) {
+                if (ShareService.running && ShareService.currentRoom.equals(room, ignoreCase = true)) {
+                    report(ctx, 6, "成功(通话) 耗时=${SystemClock.elapsedRealtime() - t0}ms")
+                    return
+                }
+                sleep(400)
+            }
+            report(ctx, 6, "通话服务未启动（缺权限或被拒绝）")
+            return
         }
 
         // 5 点录屏框 button1（最多 8 秒）

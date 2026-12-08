@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private val REQ_NOTI = 1002
     private val REQ_NOTI_PREP = 1003
     private val REQ_SPLASH = 1004
+    private val REQ_CALL_PERM = 1005
 
     private lateinit var etUrl: EditText
     private lateinit var etAuth: EditText
@@ -84,6 +85,8 @@ class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     /** 唤醒指定的清晰度档位，-1 表示用手机保存的 */
     private var pendingWakeQ = -1
+    /** 远程唤醒带来的通话模式：0 = 共享屏幕；1 = 语音；2 = 视频 */
+    private var pendingCallMode = 0
     private val stateListener: (String) -> Unit = { _ -> runOnUiThread { updateStatus() } }
 
     // 清晰度：短边像素（0 = 原始）、码率上限 kbps
@@ -290,6 +293,25 @@ class MainActivity : Activity() {
             if (!has && cbWake.isChecked) {
                 DeviceReg.setDeviceName(this, etDevName.text?.toString() ?: "")
                 DeviceReg.registerAsync(this, false)
+            }
+        }
+
+        val cbCall = CheckBox(this)
+        cbCall.text = "允许被远程语音 / 视频通话"
+        cbCall.isChecked = DeviceReg.isCallAllowed(this)
+        root.addView(cbCall)
+        val tipCall = TextView(this)
+        tipCall.text = "开着时，同账号可以从控制页让本机直接开始语音或视频（会亮屏、开麦克风 / 摄像头，通知栏会显示）；默认关，需要先授权麦克风和摄像头"
+        tipCall.textSize = 11f
+        root.addView(tipCall)
+        cbCall.setOnCheckedChangeListener { _, on ->
+            appPrefs.edit().putBoolean(DeviceReg.KEY_ALLOW_CALL, on).apply()
+            Logx.add(if (on) "允许被远程语音/视频：开" else "允许被远程语音/视频：关")
+            if (on) {
+                val need = ArrayList<String>()
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.RECORD_AUDIO)
+                if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.CAMERA)
+                if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), REQ_CALL_PERM)
             }
         }
 
@@ -528,16 +550,19 @@ class MainActivity : Activity() {
         val auto = intent.getBooleanExtra("auto", false)
         val room = intent.getStringExtra("wake_room") ?: ""
         val wq = intent.getIntExtra("wake_q", -1)
+        val wm = intent.getStringExtra("wake_mode") ?: ""
         // 立刻清掉，避免从最近任务重开或旋转时再次自动共享
         if (auto || room.isNotEmpty() || intent.hasExtra("wake_q")) {
             intent.removeExtra("auto")
             intent.removeExtra("wake_room")
             intent.removeExtra("wake_q")
+            intent.removeExtra("wake_mode")
             setIntent(intent)
         }
         if (!auto || room.isEmpty()) return
         autoMode = true
         pendingWakeQ = if (wq in 0..2) wq else -1
+        pendingCallMode = when (wm) { "a" -> 1; "v" -> 2; else -> 0 }
         RemoteLog.line(this, "MainActivity auto room=${room.take(10)}…")
         // 读已存 cfg；为空时回退 app_prefs.video_url
         val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
@@ -611,7 +636,41 @@ class MainActivity : Activity() {
             .apply()
         // 记下本次实际档位供 onActivityResult 使用
         pendingWakeQ = q
+        if (pendingCallMode != 0) {
+            startCallFromWake(q)
+            return
+        }
         launchCapture()
+    }
+
+    /** 远程语音 / 视频：不需要录屏授权，界面可见时直接启动 ShareService 的通话模式。 */
+    private fun startCallFromWake(q: Int) {
+        val video = pendingCallMode == 2
+        pendingCallMode = 0
+        pendingWakeQ = -1
+        autoMode = false
+        val missing = ArrayList<String>()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) missing.add("麦克风")
+        if (video && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) missing.add("摄像头")
+        if (missing.isNotEmpty()) {
+            val m = "通话缺权限：" + missing.joinToString("、") + "，请先在应用里打开「允许被远程语音 / 视频通话」并授权"
+            Logx.add(m)
+            RemoteLog.line(this, m)
+            return
+        }
+        val svc = Intent(this, ShareService::class.java)
+            .setAction(ShareService.ACTION_CALL)
+            .putExtra("base", pendingBase)
+            .putExtra("auth", pendingAuth)
+            .putExtra("room", pendingRoom)
+            .putExtra("short", qualityShort[q])
+            .putExtra("kbps", qualityKbps[q])
+            .putExtra("video", video)
+        Logx.add("开始" + (if (video) "视频" else "语音") + "通话：房间「" + pendingRoom + "」（唤醒）")
+        startForegroundService(svc)
+        backAfterWake = true
+        wakeShareStartedAt = System.currentTimeMillis()
+        uiHandler.postDelayed({ maybeBackAfterWake("call+800ms") }, 800L)
     }
 
     override fun onResume() {
@@ -793,6 +852,7 @@ class MainActivity : Activity() {
         when (requestCode) {
             REQ_NOTI -> launchCapture()
             REQ_NOTI_PREP -> refreshPrepChecklist()
+            REQ_CALL_PERM -> Logx.add("通话权限：" + permissions.indices.joinToString("，") { permissions[it].substringAfterLast('.') + if (grantResults.getOrNull(it) == PackageManager.PERMISSION_GRANTED) "已授权" else "被拒绝" })
         }
     }
 
