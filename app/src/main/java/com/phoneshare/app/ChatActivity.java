@@ -46,6 +46,8 @@ import android.util.Base64;
 import android.util.Rational;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.graphics.Color;
 import android.view.WindowManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
@@ -171,6 +173,9 @@ public class ChatActivity extends Activity {
     private boolean splashShown = false;
     private boolean splashRemoved = false;
     private final Handler splashHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean edgeOn = false;
+    private volatile int topInset = 0;
+    private volatile boolean lightIcons = false;
     private AppChrome chrome;
     private SharedPreferences prefs;
     private ShareBridge shareBridge;
@@ -251,6 +256,33 @@ public class ChatActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
         maybeShowSplash();
+        try {
+            root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    int top = 0;
+                    try {
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            android.graphics.Insets si = insets.getInsets(
+                                    WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
+                            top = si.top;
+                        } else {
+                            top = insets.getSystemWindowInsetTop();
+                        }
+                    } catch (Throwable ignored) {}
+                    if (top != topInset) {
+                        topInset = top;
+                        updateWebViewTopMargin();
+                        pushSatCss();
+                        logEdge();
+                    }
+                    return insets;
+                }
+            });
+            if (Build.VERSION.SDK_INT >= 20) {
+                root.requestApplyInsets();
+            }
+        } catch (Throwable ignored) {}
 
         setupWebView();
         current = new WeakReference<ChatActivity>(this);
@@ -1069,6 +1101,12 @@ public class ChatActivity extends Activity {
         @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             super.onPageStarted(view, url, favicon);
+            // 主框架开始加载新页面：重置沉浸，避免聊天页的 edge 带到视频页
+            if (edgeOn) {
+                edgeOn = false;
+                lightIcons = false;
+                try { applyEdge(); } catch (Throwable ignored) {}
+            }
             if (shareBridge != null) shareBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
             if (nativeRelay != null) nativeRelay.setMainUrl(url);
@@ -1082,6 +1120,7 @@ public class ChatActivity extends Activity {
             if (splashShown && !splashRemoved) {
                 removeSplash(true);
             }
+            try { pushSatCss(); } catch (Throwable ignored) {}
             if (shareBridge != null) shareBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
             if (nativeRelay != null) nativeRelay.setMainUrl(url);
@@ -1285,13 +1324,105 @@ public class ChatActivity extends Activity {
 
     private void setImmersiveMode(boolean on) {
         if (Build.VERSION.SDK_INT >= 19) {
-            int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    | View.SYSTEM_UI_FLAG_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
-            getWindow().getDecorView().setSystemUiVisibility(on ? flags : View.SYSTEM_UI_FLAG_VISIBLE);
+            if (on) {
+                int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+                getWindow().getDecorView().setSystemUiVisibility(flags);
+            } else {
+                applyEdge();
+            }
+        }
+    }
+
+    private void applyEdge() {
+        try {
+            if (Build.VERSION.SDK_INT >= 21) {
+                if (edgeOn) {
+                    getWindow().setStatusBarColor(Color.TRANSPARENT);
+                } else {
+                    // 恢复默认：清掉强制透明，用主题默认色
+                    try {
+                        int c = 0xFF000000;
+                        try {
+                            android.util.TypedValue tv = new android.util.TypedValue();
+                            if (getTheme().resolveAttribute(android.R.attr.statusBarColor, tv, true)) {
+                                c = tv.data;
+                            }
+                        } catch (Throwable ignored2) {}
+                        getWindow().setStatusBarColor(c);
+                    } catch (Throwable ignored) {
+                        getWindow().setStatusBarColor(0xFF000000);
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                if (edgeOn) {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                    } else {
+                        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                    }
+                } else {
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                }
+                getWindow().setAttributes(lp);
+            }
+            if (Build.VERSION.SDK_INT >= 19) {
+                int flags;
+                if (edgeOn) {
+                    flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+                    if (lightIcons && Build.VERSION.SDK_INT >= 23) {
+                        flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    }
+                } else {
+                    flags = View.SYSTEM_UI_FLAG_VISIBLE;
+                }
+                getWindow().getDecorView().setSystemUiVisibility(flags);
+            }
+            updateWebViewTopMargin();
+            pushSatCss();
+            logEdge();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void updateWebViewTopMargin() {
+        try {
+            if (webView == null || root == null) return;
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) webView.getLayoutParams();
+            if (lp == null) {
+                lp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            }
+            lp.topMargin = edgeOn ? 0 : Math.max(0, topInset);
+            webView.setLayoutParams(lp);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void pushSatCss() {
+        try {
+            float d = getResources().getDisplayMetrics().density;
+            if (d <= 0f) d = 1f;
+            float n = edgeOn ? (topInset / d) : 0f;
+            String px = String.format(java.util.Locale.US, "%.1f", n);
+            runJs("try{document.documentElement.style.setProperty('--sat','" + px + "px')}catch(e){}");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void logEdge() {
+        try {
+            float d = getResources().getDisplayMetrics().density;
+            Logx.INSTANCE.add("[边距] 顶部inset=" + topInset + " density=" + d
+                    + " 沉浸=" + (edgeOn ? "开" : "关")
+                    + " 浅色图标=" + (lightIcons ? "是" : "否"));
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1579,6 +1710,43 @@ public class ChatActivity extends Activity {
                     }
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void edge(final boolean on) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        edgeOn = on;
+                        applyEdge();
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void statusIcons(final boolean lightBackground) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        lightIcons = lightBackground;
+                        applyEdge();
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String insetTop() {
+            try {
+                float d = getResources().getDisplayMetrics().density;
+                if (d <= 0f) d = 1f;
+                return String.format(java.util.Locale.US, "%.1f", topInset / d);
+            } catch (Throwable t) {
+                return "0.0";
+            }
         }
 
         @JavascriptInterface

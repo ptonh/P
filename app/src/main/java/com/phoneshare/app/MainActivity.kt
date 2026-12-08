@@ -346,18 +346,29 @@ class MainActivity : Activity() {
         etSchedTimes.setText(ScheduleHelper.timesRaw(this))
         etSchedTimesBox = etSchedTimes
         root.addView(etSchedTimes)
-        val btnSaveTimes = button("保存固定时刻") {
+        val btnSaveTimes = button("保存定时设置") {
+            val h = etSchedH.text?.toString()?.toIntOrNull() ?: 4
+            val idle = etSchedIdle.text?.toString()?.toIntOrNull() ?: 5
+            ScheduleHelper.setHours(this, h)
+            ScheduleHelper.setIdleMin(this, idle)
             val raw = etSchedTimes.text?.toString() ?: ""
             if (!ScheduleHelper.setTimes(this, raw)) {
-                Toast.makeText(this, "格式不对", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "固定时刻格式不对", Toast.LENGTH_SHORT).show()
             } else {
                 val shown = ScheduleHelper.timesRaw(this)
                 etSchedTimes.setText(shown)
-                Toast.makeText(this, if (shown.isEmpty()) "已清除固定时刻，按间隔启动" else "固定时刻已保存", Toast.LENGTH_SHORT).show()
+                if (ScheduleHelper.isOn(this)) ScheduleHelper.scheduleNext(this)
+                Toast.makeText(this, "定时设置已保存", Toast.LENGTH_SHORT).show()
+                Logx.add("定时设置已保存 间隔=${ScheduleHelper.hours(this)}h 空闲=${ScheduleHelper.idleMin(this)}m 时刻=${ScheduleHelper.timesRaw(this)}")
                 refreshSchedUiFromPrefs()
             }
         }
-        root.addView(btnSaveTimes)
+        val rowSaveSched = LinearLayout(this)
+        rowSaveSched.orientation = LinearLayout.HORIZONTAL
+        rowSaveSched.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        rowSaveSched.addView(btnSaveTimes)
+        root.addView(rowSaveSched)
         val tvSchedSummary = TextView(this)
         tvSchedSummary.textSize = 11f
         tvSchedSummaryRef = tvSchedSummary
@@ -482,6 +493,25 @@ class MainActivity : Activity() {
         pageScroll = ScrollView(this)
         pageScroll.isFillViewport = true
         pageScroll.addView(root)
+        try {
+            // 不设透明状态栏，保持主题默认色，图标可见
+            pageScroll.fitsSystemWindows = true
+            var lastInsetTop = -1
+            pageScroll.setOnApplyWindowInsetsListener { v, insets ->
+                val top = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    insets.getInsets(android.view.WindowInsets.Type.statusBars()).top
+                } else {
+                    @Suppress("DEPRECATION")
+                    insets.systemWindowInsetTop
+                }
+                v.setPadding(v.paddingLeft, top, v.paddingRight, v.paddingBottom)
+                if (top != lastInsetTop) {
+                    lastInsetTop = top
+                    try { Logx.add("[设置页边距] top=$top") } catch (_: Throwable) {}
+                }
+                insets
+            }
+        } catch (_: Throwable) {}
         setContentView(pageScroll)
         refreshPrepChecklist()
         handleWakeIntent(intent)
