@@ -15,7 +15,9 @@ import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 把手机带到「以指定房间开始共享」：解锁（如需）→ 拉起 MainActivity(auto) → 点录屏授权。
+ * 把手机带到「以指定房间开始共享 / 通话」：
+ * 共享屏幕：解锁（如需）→ 拉起不可见的 WakeBridgeActivity → 系统录屏授权框（自动点掉）。
+ * 语音 / 视频：不解锁（锁着也直接盖在锁屏上）→ 拉起 WakeBridgeActivity → 直接起 ShareService，全程不可见。
  * 单飞；PIN 10 分钟最多一次；绝不循环重试 PIN。
  */
 object RemoteWake {
@@ -59,19 +61,20 @@ object RemoteWake {
         // 1 前置
         val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val locked = try { km.isKeyguardLocked } catch (_: Throwable) { false }
-        // 共享屏幕要点录屏弹窗，必须有无障碍；语音 / 视频不需要控制权限，
-        // 只有手机锁着、要靠无障碍输 PIN 解锁时才需要
-        if (!ControlHandler.serviceEnabled() && (mode.isEmpty() || locked)) {
-            report(ctx, 1, if (mode.isEmpty()) "无障碍未开启" else "锁着且无障碍未开启，无法解锁")
-            if (mode.isEmpty()) notifyA11yOff(ctx, room)
+        // 共享屏幕要点录屏弹窗、锁着时还要靠无障碍输 PIN 解锁，必须有无障碍；
+        // 语音 / 视频完全不需要控制权限：不点弹窗，锁着也不解锁（直接盖在锁屏上）
+        if (!ControlHandler.serviceEnabled() && mode.isEmpty()) {
+            report(ctx, 1, "无障碍未开启")
+            notifyA11yOff(ctx, room)
             return
         }
-        if (locked && !PinStore.has(ctx) && pin.isNullOrEmpty()) {
+        // 语音 / 视频锁着也能直接跑：不解锁，不需要已存 PIN，只是临时盖在锁屏上面
+        if (locked && mode.isEmpty() && !PinStore.has(ctx) && pin.isNullOrEmpty()) {
             report(ctx, 1, "锁着但未设置PIN"); return
         }
 
-        // 2/3 解锁（10 分钟限制只计「输了没解开」）
-        if (locked) {
+        // 2/3 解锁（10 分钟限制只计「输了没解开」）；语音 / 视频跳过，保持锁着
+        if (locked && mode.isEmpty()) {
             val now = System.currentTimeMillis()
             if (lastPinAt > 0 && now - lastPinAt < 10 * 60 * 1000L) {
                 report(ctx, 3, "10分钟内输错过PIN"); return
@@ -81,14 +84,16 @@ object RemoteWake {
             }
             lastPinAt = 0L // 成功则清零
             RemoteLog.line(ctx, "解锁成功 耗时=${SystemClock.elapsedRealtime() - t0}ms")
+        } else if (locked) {
+            RemoteLog.line(ctx, "锁着：语音/视频将直接盖在锁屏上运行，不解锁")
         } else {
             RemoteLog.line(ctx, "已解锁，跳过PIN")
         }
 
-        // 4 拉起 MainActivity
+        // 4 拉起不可见的 WakeBridgeActivity（不显示聊天室应用自己的界面）
         try {
-            val i = Intent(ctx, MainActivity::class.java)
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            val i = Intent(ctx, WakeBridgeActivity::class.java)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             i.putExtra("wake_room", room)
             i.putExtra("auto", true)
             if (mode.isNotEmpty()) {
@@ -98,7 +103,7 @@ object RemoteWake {
             }
             if (quality in 0..2) i.putExtra("wake_q", quality)
             ctx.startActivity(i)
-            RemoteLog.line(ctx, "已拉起 MainActivity")
+            RemoteLog.line(ctx, "已拉起 WakeBridgeActivity")
         } catch (e: Throwable) {
             report(ctx, 4, "拉起失败 ${e.javaClass.simpleName}"); return
         }

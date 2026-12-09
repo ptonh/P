@@ -63,6 +63,16 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- 远程唤醒 / 通话的不跳转入口：全透明、不进最近任务、不留历史（见 WakeBridgeActivity 说明） -->
+        <activity
+            android:name=".WakeBridgeActivity"
+            android:exported="false"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:showWhenLocked="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".PollService"
             android:exported="false"
