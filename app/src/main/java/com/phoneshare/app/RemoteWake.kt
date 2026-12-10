@@ -27,7 +27,7 @@ object RemoteWake {
     /**
      * @return true 已接手（后台线程会跑完）；false 单飞中被丢弃。
      */
-    fun run(ctx: Context, room: String, reason: String, quality: Int = -1, pin: String? = null, mode: String = "", fps: Int = 30, facing: String = "front"): Boolean {
+    fun run(ctx: Context, room: String, reason: String, quality: Int = -1, pin: String? = null, mode: String = "", fps: Int = 30, facing: String = "front", res: Int = 0): Boolean {
         val app = ctx.applicationContext
         if (!DeviceReg.isWakeAllowed(app)) {
             RemoteLog.line(app, "远程唤醒开关未开")
@@ -43,7 +43,7 @@ object RemoteWake {
         }
         Thread({
             try {
-                doRun(app, room, reason, quality, pin, mode, fps, facing)
+                doRun(app, room, reason, quality, pin, mode, fps, facing, res)
             } catch (e: Throwable) {
                 RemoteLog.line(app, "异常 ${e.javaClass.simpleName}")
                 report(app, -1, "异常")
@@ -54,8 +54,9 @@ object RemoteWake {
         return true
     }
 
-    private fun doRun(ctx: Context, room: String, reason: String, quality: Int, pin: String?, mode: String, fps: Int, facing: String) {
+    private fun doRun(ctx: Context, room: String, reason: String, quality: Int, pin: String?, mode: String, fps: Int, facing: String, res: Int) {
         val t0 = SystemClock.elapsedRealtime()
+        val tWall = System.currentTimeMillis()
         RemoteLog.line(ctx, "开始 reason=$reason room=${room.take(8)}…")
 
         // 1 前置
@@ -100,6 +101,7 @@ object RemoteWake {
                 i.putExtra("wake_mode", mode)
                 i.putExtra("wake_fps", fps)
                 i.putExtra("wake_facing", facing)
+                if (res > 0) i.putExtra("wake_res", res)
             }
             if (quality in 0..2) i.putExtra("wake_q", quality)
             ctx.startActivity(i)
@@ -118,7 +120,11 @@ object RemoteWake {
                 }
                 sleep(400)
             }
-            report(ctx, 6, "通话服务未启动（缺权限或被拒绝）")
+            val msg = if (WakeBridgeActivity.lastCreateAt < tWall)
+                "界面未创建：小米请检查『锁屏显示』『后台弹出界面』权限，或系统拦截了后台拉起"
+            else
+                "界面已创建但通话服务未启动：检查麦克风 / 摄像头权限或前台服务"
+            report(ctx, 6, msg)
             return
         }
 

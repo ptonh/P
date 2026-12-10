@@ -242,12 +242,15 @@ class ShareService : Service() {
         acquireWake()
         val fpsIn = intent.getIntExtra("fps", 30)
         val facingIn = if (intent.getStringExtra("facing") == "back") "back" else "front"
+        // 视频有自己的分辨率档，码率上限跟着分辨率走，不再用屏幕共享的「原始 / 30000」：480p≈1000、720p≈2500、1080p≈5000 kbps
+        val vres = intent.getIntExtra("vres", 0)
+        val useVres = video && (vres == 480 || vres == 720 || vres == 1080)
         val cfg = Cfg(
             base = intent.getStringExtra("base") ?: "",
             auth = intent.getStringExtra("auth") ?: "",
             room = intent.getStringExtra("room") ?: "",
-            shortSide = intent.getIntExtra("short", 720),
-            maxKbps = intent.getIntExtra("kbps", 2500),
+            shortSide = if (useVres) vres else intent.getIntExtra("short", 720),
+            maxKbps = if (useVres) (if (vres == 480) 1000 else if (vres == 720) 2500 else 5000) else intent.getIntExtra("kbps", 2500),
             fps = if (fpsIn == 30 || fpsIn == 45 || fpsIn == 60) fpsIn else 30,
             facing = facingIn
         )

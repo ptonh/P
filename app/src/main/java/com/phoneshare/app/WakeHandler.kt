@@ -7,7 +7,7 @@ import android.content.Context
  * 格式：room(32hex).seconds.dev[.quality[.mode.cp]]
  * quality 可选，只认 0/1/2；缺失、"-" 或非法当作未指定。
  * mode 可选：a = 远程语音，v = 远程视频；没有就是共享屏幕（和以前一样）。
- * cp 只在有 mode 时才有，格式「facing+fps」，例如 "f30"（前置 30 帧）、"b60"（后置 60 帧）。
+ * cp 只在有 mode 时才有，格式「facing+fps[+r分辨率]」，例如 "f30"（前置 30 帧）、"b60r1080"（后置 60 帧 1080p）。
  * pin 可选：端到端解密后的 6 位 PIN（仅本次解锁用）。
  */
 object WakeHandler {
@@ -53,17 +53,25 @@ object WakeHandler {
         }
         var fps = 30
         var facing = "front"
+        var res = 0 // 视频分辨率（短边）：480 / 720 / 1080；0 = 没指定（老控制页），沿用清晰度档
         if (mode.isNotEmpty() && parts.size == 6) {
             val cp = parts[5].trim()
             if (cp.length >= 2) {
                 val fc = cp[0]
                 if (fc == 'b') facing = "back"
-                val n = cp.substring(1).toIntOrNull()
+                // 格式：朝向 + 帧率 [+ "r" + 分辨率]，例如 f30、b60r1080
+                val rest = cp.substring(1)
+                val ri = rest.indexOf('r')
+                val n = (if (ri >= 0) rest.substring(0, ri) else rest).toIntOrNull()
                 if (n == 30 || n == 45 || n == 60) fps = n
+                if (ri >= 0) {
+                    val r = rest.substring(ri + 1).toIntOrNull()
+                    if (mode == "v" && (r == 480 || r == 720 || r == 1080)) res = r
+                }
             }
         }
         if (isDone(ctx, room)) return
-        val accepted = RemoteWake.run(ctx, room, "x-wake", q, pin, mode, fps, facing)
+        val accepted = RemoteWake.run(ctx, room, "x-wake", q, pin, mode, fps, facing, res)
         if (accepted) {
             markDone(ctx, room)
             val t = System.currentTimeMillis()

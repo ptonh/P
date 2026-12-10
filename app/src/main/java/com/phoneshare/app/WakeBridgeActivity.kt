@@ -23,6 +23,10 @@ import android.view.WindowManager
  */
 class WakeBridgeActivity : Activity() {
 
+    companion object {
+        @Volatile var lastCreateAt: Long = 0L
+    }
+
     private val REQ_CAPTURE = 2001
     private val qualityShort = listOf(720, 1080, 0)
     private val qualityKbps = listOf(2500, 5000, 30000)
@@ -33,9 +37,11 @@ class WakeBridgeActivity : Activity() {
     private var mode = ""
     private var fps = 30
     private var facing = "front"
+    private var res = 0
     private var quality = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        lastCreateAt = System.currentTimeMillis()
         super.onCreate(savedInstanceState)
         overridePendingTransition(0, 0)
 
@@ -53,11 +59,14 @@ class WakeBridgeActivity : Activity() {
             "v" -> "v"
             else -> ""
         }
+        RemoteLog.line(this, "WakeBridge: onCreate mode=$mode")
         val wq = intent.getIntExtra("wake_q", -1)
         quality = if (wq in 0..2) wq else -1
         val wfps = intent.getIntExtra("wake_fps", 30)
         fps = if (wfps == 30 || wfps == 45 || wfps == 60) wfps else 30
         facing = if (intent.getStringExtra("wake_facing") == "back") "back" else "front"
+        val wres = intent.getIntExtra("wake_res", 0)
+        res = if (wres == 480 || wres == 720 || wres == 1080) wres else 0
 
         if (room.isEmpty()) {
             RemoteLog.line(this, "WakeBridge: 缺房间号")
@@ -167,6 +176,7 @@ class WakeBridgeActivity : Activity() {
             .putExtra("video", video)
             .putExtra("fps", fps)
             .putExtra("facing", facing)
+            .putExtra("vres", res)
         RemoteLog.line(this, "WakeBridge: 开始" + (if (video) "视频" else "语音") + " room=${pendingRoom.take(8)}…")
         startForegroundService(svc)
         finishNow()

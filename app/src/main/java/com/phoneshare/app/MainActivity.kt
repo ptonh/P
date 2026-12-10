@@ -303,9 +303,30 @@ class MainActivity : Activity() {
         cbCall.isChecked = DeviceReg.isCallAllowed(this)
         root.addView(cbCall)
         val tipCall = TextView(this)
-        tipCall.text = "开着时，同账号可以从控制页让本机直接开始语音或视频（会亮屏、开麦克风 / 摄像头，通知栏会显示）；默认关，需要先授权麦克风和摄像头"
+        tipCall.text = "开着时，同账号可以从控制页让本机直接开始语音或视频（会亮屏、开麦克风 / 摄像头，通知栏会显示）；默认开，需要先授权麦克风和摄像头。小米手机请在应用权限里打开『锁屏显示』『后台弹出界面』，否则锁屏时语音 / 视频无法接通"
         tipCall.textSize = 11f
         root.addView(tipCall)
+        val btnAppPerm = Button(this)
+        btnAppPerm.text = "打开本应用权限设置"
+        btnAppPerm.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        btnAppPerm.setOnClickListener {
+            try {
+                try {
+                    val mi = Intent("miui.intent.action.APP_PERM_EDITOR")
+                    mi.setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")
+                    mi.putExtra("extra_pkgname", packageName)
+                    startActivity(mi)
+                } catch (e: Throwable) {
+                    val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    i.data = Uri.parse("package:$packageName")
+                    startActivity(i)
+                }
+            } catch (e: Throwable) {
+                Logx.add("打开应用权限设置失败 ${e.javaClass.simpleName}")
+            }
+        }
+        root.addView(btnAppPerm)
         cbCall.setOnCheckedChangeListener { _, on ->
             appPrefs.edit().putBoolean(DeviceReg.KEY_ALLOW_CALL, on).apply()
             Logx.add(if (on) "允许被远程语音/视频：开" else "允许被远程语音/视频：关")
@@ -538,6 +559,22 @@ class MainActivity : Activity() {
         } catch (_: Throwable) {}
         setContentView(pageScroll)
         refreshPrepChecklist()
+        // 通话默认开时，仅首次提示麦克风/摄像头权限
+        try {
+            if (DeviceReg.isCallAllowed(this)) {
+                val need = ArrayList<String>()
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.RECORD_AUDIO)
+                if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.CAMERA)
+                val asked = appPrefs.getBoolean("call_perm_asked", false)
+                if (need.isNotEmpty() && !asked) {
+                    appPrefs.edit().putBoolean("call_perm_asked", true).apply()
+                    requestPermissions(need.toTypedArray(), REQ_CALL_PERM)
+                    Logx.add("通话权限：首次请求 " + need.joinToString(","))
+                }
+            }
+        } catch (e: Throwable) {
+            Logx.add("通话权限检查失败 ${e.javaClass.simpleName}")
+        }
         handleWakeIntent(intent)
     }
 

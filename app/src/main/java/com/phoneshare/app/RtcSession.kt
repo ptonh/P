@@ -427,13 +427,35 @@ class RtcSession(
         if (e != null) throw RuntimeException("设置描述失败: " + e)
     }
 
+    /** degradationPreference = MAINTAIN_FRAMERATE。用反射设置：个别 SDK 版本没有这个字段，没有就跳过，不影响编译和通话。 */
+    private fun setMaintainFramerate(p: org.webrtc.RtpParameters): Boolean {
+        return try {
+            val field = org.webrtc.RtpParameters::class.java.getField("degradationPreference")
+            val enumCls = Class.forName("org.webrtc.RtpParameters\$DegradationPreference")
+            val v = enumCls.enumConstants!!.first { (it as Enum<*>).name == "MAINTAIN_FRAMERATE" }
+            field.set(p, v)
+            true
+        } catch (e: Throwable) {
+            Logx.add("这个 SDK 版本不能设置降级策略，已跳过: " + e.message)
+            false
+        }
+    }
+
     private fun tuneSender(sender: RtpSender) {
         try {
             val p = sender.parameters
             if (p.encodings.isNotEmpty()) {
                 p.encodings[0].maxBitrateBps = cfg.maxKbps * 1000
+                var extra = ""
+                if (callMode == MODE_VIDEO) {
+                    // 和视频页的发送策略一致：帧率上限 + 网络变差时优先降分辨率、保持帧率
+                    val fps = if (cfg.fps in 15..60) cfg.fps else FPS
+                    p.encodings[0].maxFramerate = fps
+                    val kept = setMaintainFramerate(p)
+                    extra = "，帧率上限 " + fps + "fps" + (if (kept) "，优先保持帧率" else "")
+                }
                 val ok = sender.setParameters(p)
-                Logx.add("发送码率上限 " + cfg.maxKbps + " kbps：" + (if (ok) "已设置" else "设置失败"))
+                Logx.add("发送码率上限 " + cfg.maxKbps + " kbps" + extra + "：" + (if (ok) "已设置" else "设置失败"))
             }
         } catch (e: Throwable) {
             Logx.add("设置码率上限失败: " + e.message)
