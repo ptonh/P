@@ -12,6 +12,7 @@ import org.json.JSONObject
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
 import org.webrtc.MediaStreamTrack
 import org.webrtc.VideoCapturer
@@ -104,6 +105,13 @@ class RtcSession(
     private var track: VideoTrack? = null
     private var capW = 0
     private var capH = 0
+    @Volatile private var camLost = false
+    @Volatile private var camSentLost = false
+    @Volatile private var camLostLogKey = ""
+    private var lastCamRetryAt = 0L
+    private var camRetryFailCount = 0
+    private var lastCamRetryLogAt = 0L
+    @Volatile private var camCaptureOn = false
     @Volatile private var curChan: DataChannel? = null
 
     private fun sendScr() {
@@ -280,7 +288,29 @@ class RtcSession(
                 Logx.add("没有可用的摄像头，改为只有语音")
                 return
             }
-            val cap = en.createCapturer(name, null)
+            val events = object : CameraVideoCapturer.CameraEventsHandler {
+                private fun markLost(ev: String, err: String?) {
+                    val key = ev + "|" + (err ?: "")
+                    if (camLost && camLostLogKey == key) return
+                    camLost = true
+                    camLostLogKey = key
+                    try { Logx.add("摄像头事件 $ev" + (if (err.isNullOrEmpty()) "" else " $err")) } catch (_: Throwable) {}
+                }
+                override fun onCameraError(errorDescription: String?) { markLost("onCameraError", errorDescription) }
+                override fun onCameraDisconnected() { markLost("onCameraDisconnected", null) }
+                override fun onCameraFreezed(errorDescription: String?) { markLost("onCameraFreezed", errorDescription) }
+                override fun onCameraOpening(cameraName: String?) {}
+                override fun onFirstFrameAvailable() {
+                    if (camLost) {
+                        camLost = false
+                        camLostLogKey = ""
+                        camRetryFailCount = 0
+                        try { Logx.add("摄像头已恢复") } catch (_: Throwable) {}
+                    }
+                }
+                override fun onCameraClosed() { markLost("onCameraClosed", null) }
+            }
+            val cap = en.createCapturer(name, events)
             if (cap == null) {
                 Logx.add("摄像头打开失败（创建采集器为空），改为只有语音")
                 return
@@ -298,6 +328,9 @@ class RtcSession(
             capturer = cap
             capW = ww
             capH = hh
+            camCaptureOn = true
+            camLost = false
+            camSentLost = false
             val tr = f.createVideoTrack("cam0", src)
             tr.setEnabled(true)
             track = tr
@@ -779,6 +812,34 @@ class RtcSession(
                 if (now - lastSizeChk >= 1000) {
                     lastSizeChk = now
                     if (callMode == MODE_SCREEN) checkOrientation()
+                    if (callMode == MODE_VIDEO && camCaptureOn) {
+                        if (camLost != camSentLost) {
+                            val msg = if (camLost) "cam:0" else "cam:1"
+                            val ch = curChan
+                            if (ch != null && ch.state() == DataChannel.State.OPEN) {
+                                sendDc(ch, msg)
+                                camSentLost = camLost
+                            }
+                        }
+                        if (camLost && now - lastCamRetryAt >= 3000L) {
+                            lastCamRetryAt = now
+                            val fps = if (cfg.fps in 15..60) cfg.fps else FPS
+                            try { capturer?.stopCapture() } catch (e: Throwable) {
+                                try { Logx.add("摄像头重试 stop 失败: " + e.message) } catch (_: Throwable) {}
+                            }
+                            try {
+                                capturer?.startCapture(capW, capH, fps)
+                                try { Logx.add("摄像头重试 startCapture 已调用") } catch (_: Throwable) {}
+                            } catch (e: Throwable) {
+                                camRetryFailCount++
+                                val shouldLog = camRetryFailCount <= 3 || now - lastCamRetryLogAt >= 30_000L
+                                if (shouldLog) {
+                                    lastCamRetryLogAt = now
+                                    try { Logx.add("摄像头重试 start 失败 #" + camRetryFailCount + ": " + e.message) } catch (_: Throwable) {}
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if (everConnected && now - lastStats >= 10000) {

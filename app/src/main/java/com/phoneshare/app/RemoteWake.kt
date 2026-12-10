@@ -56,7 +56,6 @@ object RemoteWake {
 
     private fun doRun(ctx: Context, room: String, reason: String, quality: Int, pin: String?, mode: String, fps: Int, facing: String, res: Int) {
         val t0 = SystemClock.elapsedRealtime()
-        val tWall = System.currentTimeMillis()
         RemoteLog.line(ctx, "开始 reason=$reason room=${room.take(8)}…")
 
         // 1 前置
@@ -120,11 +119,7 @@ object RemoteWake {
                 }
                 sleep(400)
             }
-            val msg = if (WakeBridgeActivity.lastCreateAt < tWall)
-                "界面未创建：小米请检查『锁屏显示』『后台弹出界面』权限，或系统拦截了后台拉起"
-            else
-                "界面已创建但通话服务未启动：检查麦克风 / 摄像头权限或前台服务"
-            report(ctx, 6, msg)
+            report(ctx, 6, "通话服务未启动（缺权限或被拒绝）")
             return
         }
 

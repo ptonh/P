@@ -23,8 +23,8 @@ object DeviceReg {
     const val KEY_DEVICE_NAME = "device_name"
     const val KEY_ALLOW_CONTROL = "allow_control"
     const val KEY_ALLOW_CALL = "allow_call"   // 允许被远程语音 / 视频通话，默认与唤醒/控制一致开
-    const val KEY_LIVE_HOLD = "live_hold"   // 实时连接（实验），默认开
-    const val KEY_LIVE_CPU = "live_cpu"     // 保持 CPU 唤醒，默认开
+    const val KEY_LIVE_HOLD = "live_hold"   // 实时连接（实验），默认关
+    const val KEY_LIVE_CPU = "live_cpu"     // 保持 CPU 唤醒，默认关
     /** 从未设置过时默认开（控制 / 唤醒共用）。 */
     const val DEFAULT_ON = true
 

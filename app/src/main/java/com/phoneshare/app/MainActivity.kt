@@ -559,7 +559,6 @@ class MainActivity : Activity() {
         } catch (_: Throwable) {}
         setContentView(pageScroll)
         refreshPrepChecklist()
-        // 通话默认开时，仅首次提示麦克风/摄像头权限
         try {
             if (DeviceReg.isCallAllowed(this)) {
                 val need = ArrayList<String>()

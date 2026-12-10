@@ -23,10 +23,6 @@ import android.view.WindowManager
  */
 class WakeBridgeActivity : Activity() {
 
-    companion object {
-        @Volatile var lastCreateAt: Long = 0L
-    }
-
     private val REQ_CAPTURE = 2001
     private val qualityShort = listOf(720, 1080, 0)
     private val qualityKbps = listOf(2500, 5000, 30000)
@@ -41,7 +37,6 @@ class WakeBridgeActivity : Activity() {
     private var quality = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        lastCreateAt = System.currentTimeMillis()
         super.onCreate(savedInstanceState)
         overridePendingTransition(0, 0)
 
@@ -59,7 +54,6 @@ class WakeBridgeActivity : Activity() {
             "v" -> "v"
             else -> ""
         }
-        RemoteLog.line(this, "WakeBridge: onCreate mode=$mode")
         val wq = intent.getIntExtra("wake_q", -1)
         quality = if (wq in 0..2) wq else -1
         val wfps = intent.getIntExtra("wake_fps", 30)
