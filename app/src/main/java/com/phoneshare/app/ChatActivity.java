@@ -2,6 +2,7 @@ package com.phoneshare.app;
 
 import android.Manifest;
 import android.annotation.TargetApi;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.KeyguardManager;
 import android.app.AlertDialog;
@@ -36,6 +37,7 @@ import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.os.Environment;
 import android.os.Message;
 import androidx.core.app.ActivityCompat;
@@ -180,6 +182,17 @@ public class ChatActivity extends Activity {
     private int kbPad = 0;
     private int lastIme = -1;
     private boolean imeWorks = false;
+    private int settledKb = 0;
+    private int candidateKb = 0;
+    private long candidateSince = 0L;
+    private long hideAt = 0L;
+    private int lastKbScreenH = 0;
+    private ValueAnimator kbPadAnim;
+    private final Runnable kbRecheck = new Runnable() {
+        @Override public void run() {
+            try { applyKeyboardInset(lastIme); } catch (Throwable ignored) {}
+        }
+    };
     private volatile boolean lightIcons = false;
     private AppChrome chrome;
     private SharedPreferences prefs;
@@ -1578,8 +1591,7 @@ public class ChatActivity extends Activity {
 
     /**
      * 键盘高度补偿：只改 WebView 的 bottomMargin。
-     * API 30+ 且曾读到过 ime()>0（imeWorks）：只用 ime，包括 0，不再用可见区域。
-     * 否则用可见区域差（阈值 15% 屏高）。
+     * API 30+ 且 imeWorks：min(ime,可见) + 快速反转时压制短暂偏高的 ime；pad 120ms 平滑。
      */
     private void applyKeyboardInset(int imeBottomFromInsets) {
         try {
@@ -1595,6 +1607,14 @@ public class ChatActivity extends Activity {
                 if (pt.y > 0) screenH = pt.y;
             } catch (Throwable ignored) {}
 
+            if (lastKbScreenH == 0) lastKbScreenH = screenH;
+            if (screenH != lastKbScreenH) {
+                settledKb = 0;
+                candidateKb = 0;
+                candidateSince = 0L;
+                lastKbScreenH = screenH;
+            }
+
             int ime = imeBottomFromInsets;
             if (Build.VERSION.SDK_INT >= 30 && ime < 0) {
                 ime = lastIme;
@@ -1604,11 +1624,11 @@ public class ChatActivity extends Activity {
             root.getWindowVisibleDisplayFrame(visRect);
             int visKb = Math.max(0, rootBottom - visRect.bottom);
             int thresh = (int) (screenH * 0.15f);
+            long now = SystemClock.uptimeMillis();
 
             int kb;
             String source;
             if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
-                // 取实际画出来的键盘：ime 与可见区域取较小者，避免多缩空隙
                 if (imeKb == 0) {
                     kb = 0;
                     source = "ime";
@@ -1628,6 +1648,37 @@ public class ChatActivity extends Activity {
                 source = "可见区域";
             }
 
+            boolean suppressed = false;
+            if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
+                if (kb == 0) {
+                    hideAt = now;
+                    candidateKb = 0;
+                    candidateSince = 0L;
+                    try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
+                } else {
+                    if (kb == candidateKb) {
+                        if (candidateSince > 0L && now - candidateSince >= 500L) {
+                            settledKb = kb;
+                        }
+                    } else {
+                        candidateKb = kb;
+                        candidateSince = now;
+                    }
+                    int bumpLimit = (int) (screenH * 0.08f);
+                    if (settledKb > 0 && kb > settledKb
+                            && hideAt > 0L && now - hideAt < 1500L
+                            && (kb - settledKb) <= bumpLimit) {
+                        suppressed = true;
+                        long delay = Math.max(0L, hideAt + 1500L - now);
+                        try {
+                            root.removeCallbacks(kbRecheck);
+                            root.postDelayed(kbRecheck, delay);
+                        } catch (Throwable ignored) {}
+                        kb = settledKb;
+                    }
+                }
+            }
+
             int gapBottom = Math.max(0, screenH - rootBottom);
             int pad = Math.max(0, kb - gapBottom);
 
@@ -1636,12 +1687,58 @@ public class ChatActivity extends Activity {
                     Logx.INSTANCE.add("[键盘] ime=" + ime + " 屏幕底距=" + gapBottom
                             + " kb=" + kb + " pad=" + pad + " SDK=" + Build.VERSION.SDK_INT
                             + " 来源=" + source + " imeWorks=" + imeWorks
-                            + " imeKb=" + imeKb + " visKb=" + visKb);
+                            + " imeKb=" + imeKb + " visKb=" + visKb
+                            + " 压制=" + (suppressed ? "是" : "否")
+                            + " settled=" + settledKb);
                 } catch (Throwable ignored) {}
-                kbPad = pad;
-                updateWebViewTopMargin();
+                animateKbPad(pad);
+            } else if (kb == 0) {
+                try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** pad 120ms 平滑过渡到目标 bottomMargin */
+    private void animateKbPad(final int targetPad) {
+        try {
+            if (kbPadAnim != null) {
+                kbPadAnim.cancel();
+                kbPadAnim = null;
+            }
+            final int from = kbPad;
+            if (from == targetPad) {
+                updateWebViewTopMargin();
+                return;
+            }
+            ValueAnimator anim = ValueAnimator.ofInt(from, targetPad);
+            anim.setDuration(120);
+            anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(ValueAnimator animation) {
+                    try {
+                        kbPad = (Integer) animation.getAnimatedValue();
+                        updateWebViewTopMargin();
+                    } catch (Throwable ignored) {}
+                }
+            });
+            anim.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(android.animation.Animator animation) {
+                    kbPad = targetPad;
+                    updateWebViewTopMargin();
+                    kbPadAnim = null;
+                }
+                @Override
+                public void onAnimationCancel(android.animation.Animator animation) {
+                    kbPadAnim = null;
+                }
+            });
+            kbPadAnim = anim;
+            anim.start();
+        } catch (Throwable t) {
+            kbPad = targetPad;
+            updateWebViewTopMargin();
         }
     }
 
