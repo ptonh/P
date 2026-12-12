@@ -2,7 +2,6 @@ package com.phoneshare.app;
 
 import android.Manifest;
 import android.annotation.TargetApi;
-import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.KeyguardManager;
 import android.app.AlertDialog;
@@ -183,11 +182,10 @@ public class ChatActivity extends Activity {
     private int lastIme = -1;
     private boolean imeWorks = false;
     private int settledKb = 0;
-    private int candidateKb = 0;
-    private long candidateSince = 0L;
+    private int heldKb = 0;
+    private long heldSince = 0L;
     private long hideAt = 0L;
     private int lastKbScreenH = 0;
-    private ValueAnimator kbPadAnim;
     private final Runnable kbRecheck = new Runnable() {
         @Override public void run() {
             try { applyKeyboardInset(lastIme); } catch (Throwable ignored) {}
@@ -1591,7 +1589,7 @@ public class ChatActivity extends Activity {
 
     /**
      * 键盘高度补偿：只改 WebView 的 bottomMargin。
-     * API 30+ 且 imeWorks：min(ime,可见) + 快速反转时压制短暂偏高的 ime；pad 120ms 平滑。
+     * API 30+ 且 imeWorks：min(ime,可见) + 快速反转时压制短暂偏高的 ime。
      */
     private void applyKeyboardInset(int imeBottomFromInsets) {
         try {
@@ -1610,8 +1608,8 @@ public class ChatActivity extends Activity {
             if (lastKbScreenH == 0) lastKbScreenH = screenH;
             if (screenH != lastKbScreenH) {
                 settledKb = 0;
-                candidateKb = 0;
-                candidateSince = 0L;
+                heldKb = 0;
+                heldSince = 0L;
                 lastKbScreenH = screenH;
             }
 
@@ -1648,26 +1646,34 @@ public class ChatActivity extends Activity {
                 source = "可见区域";
             }
 
+            // 在原始 kb 变化时结算 settled：上一段 held 持续 ≥500ms 才记入
+            int rawKb = kb;
+            long heldMs = 0L;
+            if (rawKb != heldKb) {
+                if (heldKb > 0 && heldSince > 0L) {
+                    heldMs = now - heldSince;
+                    if (heldMs >= 500L) {
+                        if (settledKb <= 0) settledKb = heldKb;
+                        else settledKb = Math.min(settledKb, heldKb);
+                    }
+                }
+                heldKb = rawKb;
+                heldSince = now;
+                heldMs = 0L;
+            } else if (heldSince > 0L) {
+                heldMs = now - heldSince;
+            }
+
             boolean suppressed = false;
             if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
-                if (kb == 0) {
+                if (rawKb == 0) {
                     hideAt = now;
-                    candidateKb = 0;
-                    candidateSince = 0L;
                     try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
                 } else {
-                    if (kb == candidateKb) {
-                        if (candidateSince > 0L && now - candidateSince >= 500L) {
-                            settledKb = kb;
-                        }
-                    } else {
-                        candidateKb = kb;
-                        candidateSince = now;
-                    }
                     int bumpLimit = (int) (screenH * 0.08f);
-                    if (settledKb > 0 && kb > settledKb
+                    if (settledKb > 0 && rawKb > settledKb
                             && hideAt > 0L && now - hideAt < 1500L
-                            && (kb - settledKb) <= bumpLimit) {
+                            && (rawKb - settledKb) <= bumpLimit) {
                         suppressed = true;
                         long delay = Math.max(0L, hideAt + 1500L - now);
                         try {
@@ -1689,58 +1695,18 @@ public class ChatActivity extends Activity {
                             + " 来源=" + source + " imeWorks=" + imeWorks
                             + " imeKb=" + imeKb + " visKb=" + visKb
                             + " 压制=" + (suppressed ? "是" : "否")
-                            + " settled=" + settledKb);
+                            + " settled=" + settledKb
+                            + " held=" + heldMs + "毫秒");
                 } catch (Throwable ignored) {}
-                animateKbPad(pad);
-            } else if (kb == 0) {
+                kbPad = pad;
+                updateWebViewTopMargin();
+            } else if (rawKb == 0) {
                 try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {
         }
     }
 
-    /** pad 120ms 平滑过渡到目标 bottomMargin */
-    private void animateKbPad(final int targetPad) {
-        try {
-            if (kbPadAnim != null) {
-                kbPadAnim.cancel();
-                kbPadAnim = null;
-            }
-            final int from = kbPad;
-            if (from == targetPad) {
-                updateWebViewTopMargin();
-                return;
-            }
-            ValueAnimator anim = ValueAnimator.ofInt(from, targetPad);
-            anim.setDuration(120);
-            anim.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
-                @Override
-                public void onAnimationUpdate(ValueAnimator animation) {
-                    try {
-                        kbPad = (Integer) animation.getAnimatedValue();
-                        updateWebViewTopMargin();
-                    } catch (Throwable ignored) {}
-                }
-            });
-            anim.addListener(new android.animation.AnimatorListenerAdapter() {
-                @Override
-                public void onAnimationEnd(android.animation.Animator animation) {
-                    kbPad = targetPad;
-                    updateWebViewTopMargin();
-                    kbPadAnim = null;
-                }
-                @Override
-                public void onAnimationCancel(android.animation.Animator animation) {
-                    kbPadAnim = null;
-                }
-            });
-            kbPadAnim = anim;
-            anim.start();
-        } catch (Throwable t) {
-            kbPad = targetPad;
-            updateWebViewTopMargin();
-        }
-    }
 
     private void pushSatCss() {
         try {
