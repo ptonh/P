@@ -64,6 +64,26 @@ object SplashStore {
         }
     }
 
+    /** 保存已裁好的位图为 splash.jpg，返回 "宽x高" 或 null */
+    fun saveCropped(ctx: Context, bmp: Bitmap): String? {
+        if (bmp.width <= 0 || bmp.height <= 0) return null
+        val out = file(ctx)
+        val part = File(ctx.filesDir, "splash.part")
+        return try {
+            FileOutputStream(part).use { fos ->
+                if (!bmp.compress(Bitmap.CompressFormat.JPEG, 85, fos)) return null
+            }
+            if (!part.renameTo(out)) {
+                part.copyTo(out, overwrite = true)
+                part.delete()
+            }
+            "${bmp.width}x${bmp.height}"
+        } catch (_: Throwable) {
+            try { part.delete() } catch (_: Throwable) {}
+            null
+        }
+    }
+
     fun decodeForDisplay(ctx: Context): Bitmap? {
         val f = file(ctx)
         if (!f.isFile) return null

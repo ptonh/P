@@ -63,6 +63,13 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".CropActivity"
+            android:exported="false"
+            android:label="裁剪启动图"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
         <!-- 远程唤醒 / 通话的不跳转入口：全透明、不进最近任务、不留历史（见 WakeBridgeActivity 说明） -->
         <activity
             android:name=".WakeBridgeActivity"

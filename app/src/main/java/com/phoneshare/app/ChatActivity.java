@@ -3,6 +3,7 @@ package com.phoneshare.app;
 import android.Manifest;
 import android.annotation.TargetApi;
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -98,6 +99,7 @@ public class ChatActivity extends Activity {
     private static final int REQ_STORAGE = 2;
     private static final int REQ_NOTIF = 4;
     private static final int REQ_FILE = 3;
+    private static final int REQ_CALL_PERM = 5;
 
     // 下载时网页把文件转成 base64 文本传给软件，限制大小防止内存溢出（约 50MB 文件）
     private static final int MAX_DATA_CHARS = 70 * 1024 * 1024;
@@ -175,6 +177,8 @@ public class ChatActivity extends Activity {
     private final Handler splashHandler = new Handler(Looper.getMainLooper());
     private volatile boolean edgeOn = false;
     private volatile int topInset = 0;
+    private int kbPad = 0;
+    private int lastIme = -1;
     private volatile boolean lightIcons = false;
     private AppChrome chrome;
     private SharedPreferences prefs;
@@ -203,6 +207,8 @@ public class ChatActivity extends Activity {
     private volatile boolean resumed = false;
     /** 软件是否在前台可见（后台查询服务据此决定要不要查） */
     static volatile boolean visible = false;
+    private int pendingNtfRoom = 0;
+    private boolean pageLoaded = false;
     /** 远程退出登录时取当前实例通知网页 */
     static WeakReference<ChatActivity> current;
 
@@ -239,15 +245,22 @@ public class ChatActivity extends Activity {
 
         Notifier.init(this);
         new Thread(new Runnable() { public void run() { try { LanFetcher.cleanupStale(ChatActivity.this); } catch (Throwable ignored) {} } }).start(); // 安卓 13 会在这时弹出"允许通知"
+        boolean askedNotif = false;
         if (Build.VERSION.SDK_INT >= 33) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
                 ActivityCompat.requestPermissions(this,
                         new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+                askedNotif = true;
             }
+        }
+        // 本页是启动页：未同时弹通知权限时，在这里问一次通话权限
+        if (!askedNotif) {
+            askCallPermOnce();
         }
         applyBg();
         applyCallFlags(getIntent());
+        processNtfRoomIntent(getIntent());
         capturePermIntent(getIntent());
 
         root = new FrameLayout(this);
@@ -261,11 +274,18 @@ public class ChatActivity extends Activity {
                 @Override
                 public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                     int top = 0;
+                    int imeBottom = -1;
                     try {
                         if (Build.VERSION.SDK_INT >= 30) {
                             android.graphics.Insets si = insets.getInsets(
                                     WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
                             top = si.top;
+                            try {
+                                imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                                lastIme = imeBottom;
+                            } catch (Throwable ignored2) {
+                                imeBottom = -1;
+                            }
                         } else {
                             top = insets.getSystemWindowInsetTop();
                         }
@@ -276,12 +296,28 @@ public class ChatActivity extends Activity {
                         pushSatCss();
                         logEdge();
                     }
+                    // 键盘：API 30+ 优先 ime()；读不到或 0 时与低版本一样用可见区域
+                    applyKeyboardInset(imeBottom);
                     return insets;
                 }
             });
             if (Build.VERSION.SDK_INT >= 20) {
                 root.requestApplyInsets();
             }
+            // API 26–29 及旋转/分屏后重算键盘高度
+            root.getViewTreeObserver().addOnGlobalLayoutListener(
+                    new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+                        @Override
+                        public void onGlobalLayout() {
+                            try {
+                                if (Build.VERSION.SDK_INT >= 30) {
+                                    applyKeyboardInset(lastIme);
+                                } else {
+                                    applyKeyboardInset(-1);
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    });
         } catch (Throwable ignored) {}
 
         setupWebView();
@@ -304,6 +340,7 @@ public class ChatActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         applyCallFlags(intent);
+        processNtfRoomIntent(intent);
         capturePermIntent(intent);
         if (intent != null && ACTION_SETTINGS.equals(intent.getAction())) {
             try {
@@ -358,6 +395,10 @@ public class ChatActivity extends Activity {
     protected void onStop() {
         super.onStop();
         visible = false;
+        try {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                    | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -365,9 +406,21 @@ public class ChatActivity extends Activity {
         try { PollService.noteUserPresent(); } catch (Throwable ignored) {}
         super.onResume();
         resumed = true;
+        try {
+            KeyguardManager kg = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+            if (kg == null || !kg.isKeyguardLocked()) {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                        | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+            }
+        } catch (Throwable ignored) {}
         Notifier.cancelCall(this); // 回到软件，来电界面已在网页里，停掉通知铃声
+        try { Notifier.cancelRing(this); } catch (Throwable ignored) {}
         Notifier.cancelMsgs(this);
         try { PermNotifier.INSTANCE.clearIfGranted(this); } catch (Throwable ignored) {}
+        if (pageLoaded) {
+            maybeOpenFromNtf();
+            flushNtfAcks();
+        }
         if (settingsDialog != null && settingsDialog.isShowing()) {
             refreshPermButtons();
         }
@@ -574,11 +627,75 @@ public class ChatActivity extends Activity {
         }
     }
 
-    /** 点来电通知进来时，锁屏上也能亮屏显示 */
+
+    private void processNtfRoomIntent(Intent it) {
+        if (it == null) return;
+        int room = it.getIntExtra("ntf_room", 0);
+        if (room > 0) {
+            pendingNtfRoom = room;
+            it.removeExtra("ntf_room");
+            setIntent(it);
+        }
+    }
+
+    private void maybeOpenFromNtf() {
+        if (pendingNtfRoom <= 0) return;
+        if (!pageLoaded) return;
+        final int room = pendingNtfRoom;
+        pendingNtfRoom = 0;
+        String js = "(function t(n){ if (typeof openFromNtf === 'function') { openFromNtf({room: "
+                + room + "}); } else if (n > 0) { setTimeout(function(){ t(n-1); }, 500); } })(10);";
+        runJs(js);
+    }
+
+    private void flushNtfAcks() {
+        if (!pageLoaded) return;
+        try {
+            SharedPreferences st = getSharedPreferences("bg_state", MODE_PRIVATE);
+            String rings = st.getString("ring_ack", "");
+            String ntfs = st.getString("ntf_ack", "");
+            boolean clearRing = false, clearNtf = false;
+            if (rings != null && rings.length() > 0) {
+                String[] parts = rings.split(",");
+                for (String p : parts) {
+                    p = p.trim();
+                    if (p.length() == 0) continue;
+                    String js = "(function t(n){ if (typeof ringAck === 'function') { ringAck("
+                            + JSONObject.quote(p) + "); } else if (n > 0) { setTimeout(function(){ t(n-1); }, 500); } })(10);";
+                    runJs(js);
+                }
+                clearRing = true;
+            }
+            if (ntfs != null && ntfs.length() > 0) {
+                String[] parts = ntfs.split(",");
+                for (String p : parts) {
+                    p = p.trim();
+                    if (p.length() == 0) continue;
+                    String js = "(function t(n){ if (typeof ntfAck === 'function') { ntfAck("
+                            + JSONObject.quote(p) + "); } else if (n > 0) { setTimeout(function(){ t(n-1); }, 500); } })(10);";
+                    runJs(js);
+                }
+                clearNtf = true;
+            }
+            if (clearRing || clearNtf) {
+                SharedPreferences.Editor ed = st.edit();
+                if (clearRing) ed.putString("ring_ack", "");
+                if (clearNtf) ed.putString("ntf_ack", "");
+                ed.apply();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** 点来电通知进来且当前仍锁屏时，才允许在锁屏上显示；解锁后由 onResume/onStop 清掉标志。 */
     private void applyCallFlags(Intent it) {
         if (it != null && it.getBooleanExtra("call", false)) {
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
-                    | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+            try {
+                KeyguardManager kg = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+                if (kg != null && kg.isKeyguardLocked()) {
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                            | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -598,6 +715,34 @@ public class ChatActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             splashShown = true;
             splashRemoved = false;
+            // 启动图期间按沉浸布局，避免页面 edge(true) 后跳一下
+            try {
+                if (Build.VERSION.SDK_INT >= 21) {
+                    getWindow().setStatusBarColor(Color.TRANSPARENT);
+                }
+                if (Build.VERSION.SDK_INT >= 19) {
+                    int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+                    if (Build.VERSION.SDK_INT >= 23 && lightIcons) {
+                        flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                    }
+                    getWindow().getDecorView().setSystemUiVisibility(flags);
+                }
+                if (Build.VERSION.SDK_INT >= 28) {
+                    try {
+                        android.view.WindowManager.LayoutParams lpw = getWindow().getAttributes();
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            lpw.layoutInDisplayCutoutMode =
+                                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                        } else {
+                            lpw.layoutInDisplayCutoutMode =
+                                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                        }
+                        getWindow().setAttributes(lpw);
+                    } catch (Throwable ignored2) {}
+                }
+                updateWebViewTopMargin();
+            } catch (Throwable ignored) {}
             splashHandler.postDelayed(new Runnable() {
                 @Override public void run() { removeSplash(true); }
             }, 10000);
@@ -609,11 +754,15 @@ public class ChatActivity extends Activity {
         if (splashRemoved) return;
         splashRemoved = true;
         final ImageView v = splashView;
-        if (v == null) return;
+        if (v == null) {
+            restoreAfterSplash();
+            return;
+        }
         if (!animated) {
             try { root.removeView(v); } catch (Throwable ignored) {}
             try { v.setImageDrawable(null); } catch (Throwable ignored) {}
             splashView = null;
+            restoreAfterSplash();
             return;
         }
         try {
@@ -626,6 +775,7 @@ public class ChatActivity extends Activity {
                     try { root.removeView(v); } catch (Throwable ignored) {}
                     try { v.setImageDrawable(null); } catch (Throwable ignored) {}
                     if (splashView == v) splashView = null;
+                    restoreAfterSplash();
                 }
             });
             v.startAnimation(a);
@@ -633,7 +783,17 @@ public class ChatActivity extends Activity {
             try { root.removeView(v); } catch (Throwable ignored) {}
             try { v.setImageDrawable(null); } catch (Throwable ignored) {}
             splashView = null;
+            restoreAfterSplash();
         }
+    }
+
+    /** 启动图撤掉后恢复页面真实的 edgeOn 状态 */
+    private void restoreAfterSplash() {
+        try {
+            applyEdge();
+            updateWebViewTopMargin();
+            pushSatCss();
+        } catch (Throwable ignored) {}
     }
 
     // ---------------------------------------------------------------- WebView 设置
@@ -1102,7 +1262,8 @@ public class ChatActivity extends Activity {
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             super.onPageStarted(view, url, favicon);
             // 主框架开始加载新页面：重置沉浸，避免聊天页的 edge 带到视频页
-            if (edgeOn) {
+            // 启动图还在时不要关掉沉浸，否则启动图会跳一下
+            if (edgeOn && !(splashShown && !splashRemoved)) {
                 edgeOn = false;
                 lightIcons = false;
                 try { applyEdge(); } catch (Throwable ignored) {}
@@ -1131,6 +1292,9 @@ public class ChatActivity extends Activity {
             runJs(PROBE_JS);
             runJs(SHIM_JS);
             applyPendingWebLogout();
+            pageLoaded = true;
+            maybeOpenFromNtf();
+            flushNtfAcks();
         }
 
         @Override
@@ -1399,8 +1563,64 @@ public class ChatActivity extends Activity {
                 lp = new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
             }
-            lp.topMargin = edgeOn ? 0 : Math.max(0, topInset);
+            boolean splashOn = splashShown && !splashRemoved;
+            int top = (edgeOn || splashOn) ? 0 : Math.max(0, topInset);
+            int bottom = Math.max(0, kbPad);
+            if (lp.topMargin == top && lp.bottomMargin == bottom) return;
+            lp.topMargin = top;
+            lp.bottomMargin = bottom;
             webView.setLayoutParams(lp);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 键盘高度补偿：只改 WebView 的 bottomMargin。
+     * imeBottomFromInsets >= 0 表示来自 WindowInsets.Type.ime()；否则用可见区域推算。
+     */
+    private void applyKeyboardInset(int imeBottomFromInsets) {
+        try {
+            if (root == null) return;
+            int[] loc = new int[2];
+            root.getLocationOnScreen(loc);
+            int rootBottom = loc[1] + root.getHeight();
+            int screenH = getResources().getDisplayMetrics().heightPixels;
+            try {
+                android.view.Display disp = getWindowManager().getDefaultDisplay();
+                android.graphics.Point pt = new android.graphics.Point();
+                disp.getRealSize(pt);
+                if (pt.y > 0) screenH = pt.y;
+            } catch (Throwable ignored) {}
+
+            int ime = imeBottomFromInsets;
+            int kb;
+            if (Build.VERSION.SDK_INT >= 30 && ime > 0) {
+                kb = ime;
+            } else {
+                android.graphics.Rect r = new android.graphics.Rect();
+                root.getWindowVisibleDisplayFrame(r);
+                kb = Math.max(0, rootBottom - r.bottom);
+                if (kb < (int) (screenH * 0.15f)) kb = 0;
+            }
+            // ime() 声明可读但为 0 时，再试一次可见区域（旧全屏标志可能传不到 ime）
+            if (Build.VERSION.SDK_INT >= 30 && ime == 0) {
+                android.graphics.Rect r = new android.graphics.Rect();
+                root.getWindowVisibleDisplayFrame(r);
+                int visKb = Math.max(0, rootBottom - r.bottom);
+                if (visKb >= (int) (screenH * 0.15f)) kb = visKb;
+            }
+
+            int gapBottom = Math.max(0, screenH - rootBottom);
+            int pad = Math.max(0, kb - gapBottom);
+
+            if (pad != kbPad) {
+                try {
+                    Logx.INSTANCE.add("[键盘] ime=" + ime + " 屏幕底距=" + gapBottom
+                            + " kb=" + kb + " pad=" + pad + " SDK=" + Build.VERSION.SDK_INT);
+                } catch (Throwable ignored) {}
+                kbPad = pad;
+                updateWebViewTopMargin();
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -1461,11 +1681,55 @@ public class ChatActivity extends Activity {
         }
     }
 
+
+    /** 通话默认开时，启动页一次性请求麦克风/摄像头；靠 call_perm_asked 只问一次。 */
+    private void askCallPermOnce() {
+        try {
+            if (!DeviceReg.INSTANCE.isCallAllowed(this)) return;
+            boolean needAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED;
+            boolean needCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                    != PackageManager.PERMISSION_GRANTED;
+            if (!needAudio && !needCam) return;
+            if (prefs == null) prefs = getSharedPreferences("app_prefs", MODE_PRIVATE);
+            if (prefs.getBoolean("call_perm_asked", false)) return;
+            prefs.edit().putBoolean("call_perm_asked", true).apply();
+            ArrayList<String> need = new ArrayList<String>();
+            if (needAudio) need.add(Manifest.permission.RECORD_AUDIO);
+            if (needCam) need.add(Manifest.permission.CAMERA);
+            ActivityCompat.requestPermissions(this, need.toArray(new String[0]), REQ_CALL_PERM);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < need.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(need.get(i).substring(need.get(i).lastIndexOf('.') + 1));
+            }
+            Logx.INSTANCE.add("通话权限：启动页首次请求 " + sb.toString());
+        } catch (Throwable e) {
+            try { Logx.INSTANCE.add("通话权限检查失败 " + e.getClass().getSimpleName()); } catch (Throwable ignored) {}
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_MEDIA) {
             if (Build.VERSION.SDK_INT >= 21) onMediaPermissionResult();
+        } else if (requestCode == REQ_NOTIF) {
+            askCallPermOnce();
+        } else if (requestCode == REQ_CALL_PERM) {
+            try {
+                StringBuilder sb = new StringBuilder("通话权限结果：");
+                for (int i = 0; i < permissions.length; i++) {
+                    if (i > 0) sb.append("，");
+                    String name = permissions[i];
+                    int dot = name.lastIndexOf('.');
+                    if (dot >= 0) name = name.substring(dot + 1);
+                    boolean ok = grantResults != null && i < grantResults.length
+                            && grantResults[i] == PackageManager.PERMISSION_GRANTED;
+                    sb.append(name).append(ok ? "已授权" : "被拒绝");
+                }
+                Logx.INSTANCE.add(sb.toString());
+            } catch (Throwable ignored) {}
         } else if (requestCode == REQ_STORAGE) {
             final String name = pendingName;
             final byte[] bytes = pendingBytes;
@@ -1639,6 +1903,60 @@ public class ChatActivity extends Activity {
                 public void run() {
                     showSysNotification(title == null ? "" : title,
                             body == null ? "" : body, tag == null ? "" : tag);
+                }
+            });
+        }
+
+
+        // 带聊天室编号的通用通知；id 与后台 x-ntf 共用去重（ntf_done / ntf_ack）
+        @JavascriptInterface
+        public void notifyRoom(final String title, final String body, final String id, final int room) {
+            final String safeId = id == null ? "" : id.trim();
+            if (safeId.length() == 0) return;
+            try {
+                SharedPreferences st = getSharedPreferences("bg_state", MODE_PRIVATE);
+                java.util.ArrayList<String> done = new java.util.ArrayList<String>();
+                String rawDone = st.getString("ntf_done", "");
+                if (rawDone != null && rawDone.length() > 0) {
+                    for (String s : rawDone.split(",")) {
+                        s = s.trim();
+                        if (s.length() > 0) done.add(s);
+                    }
+                }
+                if (done.contains(safeId)) return;
+                done.add(safeId);
+                while (done.size() > 30) done.remove(0);
+                java.util.ArrayList<String> ack = new java.util.ArrayList<String>();
+                String rawAck = st.getString("ntf_ack", "");
+                if (rawAck != null && rawAck.length() > 0) {
+                    for (String s : rawAck.split(",")) {
+                        s = s.trim();
+                        if (s.length() > 0) ack.add(s);
+                    }
+                }
+                if (!ack.contains(safeId)) {
+                    ack.add(safeId);
+                    while (ack.size() > 30) ack.remove(0);
+                }
+                StringBuilder dsb = new StringBuilder();
+                for (int i = 0; i < done.size(); i++) {
+                    if (i > 0) dsb.append(',');
+                    dsb.append(done.get(i));
+                }
+                StringBuilder asb = new StringBuilder();
+                for (int i = 0; i < ack.size(); i++) {
+                    if (i > 0) asb.append(',');
+                    asb.append(ack.get(i));
+                }
+                st.edit().putString("ntf_done", dsb.toString()).putString("ntf_ack", asb.toString()).apply();
+            } catch (Throwable ignored) {}
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Notifier.showNtfMsg(ChatActivity.this,
+                            title == null ? "" : title,
+                            body == null ? "" : body,
+                            safeId, room);
                 }
             });
         }

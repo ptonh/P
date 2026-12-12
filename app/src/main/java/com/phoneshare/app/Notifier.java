@@ -27,6 +27,7 @@ final class Notifier {
     static final String CH_MSG = "chat_msg2";
     static final String CH_CALL = "chat_call";
     static final int CALL_NID = 1001;
+    static final int RING_NID = 1002;
     static final long CALL_RING_MS = 60 * 1000L; // 与聊天脚本的 RING_MS 一致
 
     /** 已经通知过的最大消息序号（网页和后台查询共用，防止同一条消息通知两次） */
@@ -138,6 +139,71 @@ final class Notifier {
         Notification n = b.build();
         n.flags |= Notification.FLAG_INSISTENT;
         NotificationManagerCompat.from(c).notify(CALL_NID, n);
+    }
+
+
+    private static PendingIntent openRoom(Context c, boolean call, int room, int requestCode) {
+        Intent it = new Intent(c, ChatActivity.class);
+        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        if (call) it.putExtra("call", true);
+        if (room > 0) it.putExtra("ntf_room", room);
+        return PendingIntent.getActivity(c, requestCode, it,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    /** 通用 ring：复用来电渠道系统铃声，循环响；id=RING_NID。不用全屏意图，避免锁屏直接拉起页面掐铃。 */
+    static void showRing(Context c, String title, String body, int room, int ttlSec) {
+        init(c);
+        int ttl = ttlSec;
+        if (ttl < 10) ttl = 10;
+        if (ttl > 300) ttl = 300;
+        PendingIntent pi = openRoom(c, false, room, 200 + Math.max(0, room));
+        NotificationCompat.Builder b = new NotificationCompat.Builder(c, CH_CALL)
+                .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+                .setContentTitle(title != null && title.length() > 0 ? title : "提醒")
+                .setContentText(body != null ? body : "")
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setOngoing(false)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(pi)
+                .setTimeoutAfter(ttl * 1000L);
+        if (Build.VERSION.SDK_INT < 26) {
+            b.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+                    android.media.AudioManager.STREAM_RING);
+            b.setVibrate(new long[]{0, 600, 400, 600, 400, 600});
+        }
+        Notification n = b.build();
+        n.flags |= Notification.FLAG_INSISTENT;
+        NotificationManagerCompat.from(c).notify(RING_NID, n);
+    }
+
+    static void cancelRing(Context c) {
+        NotificationManagerCompat.from(c).cancel(RING_NID);
+    }
+
+    /** 通用 msg 通知：tag = ntf-{id}，点击带 ntf_room */
+    static void showNtfMsg(Context c, String title, String body, String id, int room) {
+        init(c);
+        String tag = "ntf-" + (id != null ? id : "");
+        PendingIntent pi = openRoom(c, false, room, 300 + Math.max(0, room));
+        Notification n = new NotificationCompat.Builder(c, CH_MSG)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setContentTitle(title != null && title.length() > 0 ? title : "新消息")
+                .setContentText(body != null ? body : "")
+                .setAutoCancel(true)
+                .setDefaults(Notification.DEFAULT_ALL)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(pi)
+                .build();
+        int nid = tag.hashCode();
+        POSTED.add(nid);
+        NotificationManagerCompat nm = NotificationManagerCompat.from(c);
+        nm.cancel(nid);
+        nm.notify(nid, n);
     }
 
     static void cancelCall(Context c) {

@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private val REQ_NOTI = 1002
     private val REQ_NOTI_PREP = 1003
     private val REQ_SPLASH = 1004
+    private val REQ_CROP = 1005
     private val REQ_CALL_PERM = 1005
 
     private lateinit var etUrl: EditText
@@ -920,16 +921,30 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_SPLASH) {
             if (resultCode == RESULT_OK && data?.data != null) {
-                val info = SplashStore.saveFromUri(this, data.data!!)
-                if (info != null) {
-                    Toast.makeText(this, "启动图已保存 $info", Toast.LENGTH_SHORT).show()
-                    Logx.add("启动图已保存 $info")
-                    try { tvSplashView?.text = SplashStore.statusText(this) } catch (_: Throwable) {}
-                } else {
-                    Toast.makeText(this, "图片读取失败", Toast.LENGTH_SHORT).show()
+                val uri = data.data!!
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Throwable) {}
+                try {
+                    val i = Intent(this, CropActivity::class.java)
+                    i.data = uri
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    startActivityForResult(i, REQ_CROP)
+                } catch (e: Throwable) {
+                    Toast.makeText(this, "无法打开裁剪", Toast.LENGTH_SHORT).show()
+                    Logx.add("启动图裁剪打开失败 ${e.javaClass.simpleName}")
                 }
             }
-            // 刷新文案：重建界面麻烦，下次进入设置页可见
+            return
+        }
+        if (requestCode == REQ_CROP) {
+            if (resultCode == RESULT_OK) {
+                val info = SplashStore.statusText(this).replace("启动图：已设置 ", "")
+                Toast.makeText(this, "启动图已保存 $info", Toast.LENGTH_SHORT).show()
+                Logx.add("启动图已保存 $info")
+                try { tvSplashView?.text = SplashStore.statusText(this) } catch (_: Throwable) {}
+            }
             return
         }
         if (requestCode != REQ_CAPTURE) return
