@@ -1599,20 +1599,32 @@ public class ChatActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 30 && ime < 0) {
                 ime = lastIme;
             }
+            int imeKb = Math.max(0, ime);
+            android.graphics.Rect visRect = new android.graphics.Rect();
+            root.getWindowVisibleDisplayFrame(visRect);
+            int visKb = Math.max(0, rootBottom - visRect.bottom);
+            int thresh = (int) (screenH * 0.15f);
+
             int kb;
             String source;
             if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
-                // 只用 ime（含 0），避免收起过渡中可见区域差偏大
-                kb = Math.max(0, ime);
-                source = "ime";
-            } else if (Build.VERSION.SDK_INT >= 30 && ime > 0) {
-                kb = ime;
+                // 取实际画出来的键盘：ime 与可见区域取较小者，避免多缩空隙
+                if (imeKb == 0) {
+                    kb = 0;
+                    source = "ime";
+                } else if (visKb >= thresh) {
+                    kb = Math.min(imeKb, visKb);
+                    source = "ime+可见";
+                } else {
+                    kb = imeKb;
+                    source = "ime";
+                }
+            } else if (Build.VERSION.SDK_INT >= 30 && imeKb > 0) {
+                kb = imeKb;
                 source = "ime";
             } else {
-                android.graphics.Rect r = new android.graphics.Rect();
-                root.getWindowVisibleDisplayFrame(r);
-                kb = Math.max(0, rootBottom - r.bottom);
-                if (kb < (int) (screenH * 0.15f)) kb = 0;
+                kb = visKb;
+                if (kb < thresh) kb = 0;
                 source = "可见区域";
             }
 
@@ -1623,7 +1635,8 @@ public class ChatActivity extends Activity {
                 try {
                     Logx.INSTANCE.add("[键盘] ime=" + ime + " 屏幕底距=" + gapBottom
                             + " kb=" + kb + " pad=" + pad + " SDK=" + Build.VERSION.SDK_INT
-                            + " 来源=" + source + " imeWorks=" + imeWorks);
+                            + " 来源=" + source + " imeWorks=" + imeWorks
+                            + " imeKb=" + imeKb + " visKb=" + visKb);
                 } catch (Throwable ignored) {}
                 kbPad = pad;
                 updateWebViewTopMargin();
