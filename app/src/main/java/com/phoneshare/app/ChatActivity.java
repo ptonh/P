@@ -179,6 +179,7 @@ public class ChatActivity extends Activity {
     private volatile int topInset = 0;
     private int kbPad = 0;
     private int lastIme = -1;
+    private boolean imeWorks = false;
     private volatile boolean lightIcons = false;
     private AppChrome chrome;
     private SharedPreferences prefs;
@@ -283,6 +284,7 @@ public class ChatActivity extends Activity {
                             try {
                                 imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
                                 lastIme = imeBottom;
+                                if (imeBottom > 0) imeWorks = true;
                             } catch (Throwable ignored2) {
                                 imeBottom = -1;
                             }
@@ -1576,7 +1578,8 @@ public class ChatActivity extends Activity {
 
     /**
      * 键盘高度补偿：只改 WebView 的 bottomMargin。
-     * imeBottomFromInsets >= 0 表示来自 WindowInsets.Type.ime()；否则用可见区域推算。
+     * API 30+ 且曾读到过 ime()>0（imeWorks）：只用 ime，包括 0，不再用可见区域。
+     * 否则用可见区域差（阈值 15% 屏高）。
      */
     private void applyKeyboardInset(int imeBottomFromInsets) {
         try {
@@ -1593,21 +1596,24 @@ public class ChatActivity extends Activity {
             } catch (Throwable ignored) {}
 
             int ime = imeBottomFromInsets;
+            if (Build.VERSION.SDK_INT >= 30 && ime < 0) {
+                ime = lastIme;
+            }
             int kb;
-            if (Build.VERSION.SDK_INT >= 30 && ime > 0) {
+            String source;
+            if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
+                // 只用 ime（含 0），避免收起过渡中可见区域差偏大
+                kb = Math.max(0, ime);
+                source = "ime";
+            } else if (Build.VERSION.SDK_INT >= 30 && ime > 0) {
                 kb = ime;
+                source = "ime";
             } else {
                 android.graphics.Rect r = new android.graphics.Rect();
                 root.getWindowVisibleDisplayFrame(r);
                 kb = Math.max(0, rootBottom - r.bottom);
                 if (kb < (int) (screenH * 0.15f)) kb = 0;
-            }
-            // ime() 声明可读但为 0 时，再试一次可见区域（旧全屏标志可能传不到 ime）
-            if (Build.VERSION.SDK_INT >= 30 && ime == 0) {
-                android.graphics.Rect r = new android.graphics.Rect();
-                root.getWindowVisibleDisplayFrame(r);
-                int visKb = Math.max(0, rootBottom - r.bottom);
-                if (visKb >= (int) (screenH * 0.15f)) kb = visKb;
+                source = "可见区域";
             }
 
             int gapBottom = Math.max(0, screenH - rootBottom);
@@ -1616,7 +1622,8 @@ public class ChatActivity extends Activity {
             if (pad != kbPad) {
                 try {
                     Logx.INSTANCE.add("[键盘] ime=" + ime + " 屏幕底距=" + gapBottom
-                            + " kb=" + kb + " pad=" + pad + " SDK=" + Build.VERSION.SDK_INT);
+                            + " kb=" + kb + " pad=" + pad + " SDK=" + Build.VERSION.SDK_INT
+                            + " 来源=" + source + " imeWorks=" + imeWorks);
                 } catch (Throwable ignored) {}
                 kbPad = pad;
                 updateWebViewTopMargin();
