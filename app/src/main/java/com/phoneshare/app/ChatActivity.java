@@ -309,8 +309,17 @@ public class ChatActivity extends Activity {
                         pushSatCss();
                         logEdge();
                     }
-                    // 键盘：API 30+ 优先 ime()；读不到或 0 时与低版本一样用可见区域
+                    // 键盘：先读 ime 再决定是否向下传递（避免 WebView 再缩一次）
                     applyKeyboardInset(imeBottom);
+                    if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
+                        try {
+                            return new WindowInsets.Builder(insets)
+                                    .setInsets(WindowInsets.Type.ime(), android.graphics.Insets.NONE)
+                                    .build();
+                        } catch (Throwable ignored) {
+                            return insets;
+                        }
+                    }
                     return insets;
                 }
             });
