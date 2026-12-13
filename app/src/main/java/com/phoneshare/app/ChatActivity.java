@@ -179,6 +179,7 @@ public class ChatActivity extends Activity {
     private volatile boolean edgeOn = false;
     private volatile int topInset = 0;
     private int kbPad = 0;
+    private static final int KB_HOLD_MS = 400;
     private int lastIme = -1;
     private boolean imeWorks = false;
     private int settledKb = 0;
@@ -1619,7 +1620,13 @@ public class ChatActivity extends Activity {
                 settledKb = 0;
                 heldKb = 0;
                 heldSince = 0L;
+                hideAt = 0L;
                 lastKbScreenH = screenH;
+                try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
+                if (kbPad != 0) {
+                    kbPad = 0;
+                    updateWebViewTopMargin();
+                }
             }
 
             int ime = imeBottomFromInsets;
@@ -1630,33 +1637,37 @@ public class ChatActivity extends Activity {
             android.graphics.Rect visRect = new android.graphics.Rect();
             root.getWindowVisibleDisplayFrame(visRect);
             int visKb = Math.max(0, rootBottom - visRect.bottom);
+            int gapBottom = Math.max(0, screenH - rootBottom);
+            // ime 从屏幕底量起需减导航栏；vis 已是盖进根视图的高度，不能再减
+            int imeOverlap = Math.max(0, imeKb - gapBottom);
+            int visOverlap = visKb;
             int thresh = (int) (screenH * 0.15f);
             long now = SystemClock.uptimeMillis();
 
-            int kb;
+            int overlap;
             String source;
             if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
                 if (imeKb == 0) {
-                    kb = 0;
+                    overlap = 0;
                     source = "ime";
-                } else if (visKb >= thresh) {
-                    kb = Math.min(imeKb, visKb);
+                } else if (visOverlap >= thresh) {
+                    overlap = Math.min(imeOverlap, visOverlap);
                     source = "ime+可见";
                 } else {
-                    kb = imeKb;
+                    overlap = imeOverlap;
                     source = "ime";
                 }
             } else if (Build.VERSION.SDK_INT >= 30 && imeKb > 0) {
-                kb = imeKb;
+                overlap = imeOverlap;
                 source = "ime";
             } else {
-                kb = visKb;
-                if (kb < thresh) kb = 0;
+                overlap = visOverlap;
+                if (overlap < thresh) overlap = 0;
                 source = "可见区域";
             }
 
-            // 在原始 kb 变化时结算 settled：上一段 held 持续 ≥500ms 才记入
-            int rawKb = kb;
+            // 在原始 overlap 变化时结算 settled：上一段 held 持续 ≥500ms 才记入
+            int rawKb = overlap;
             long heldMs = 0L;
             if (rawKb != heldKb) {
                 if (heldKb > 0 && heldSince > 0L) {
@@ -1666,6 +1677,10 @@ public class ChatActivity extends Activity {
                         else settledKb = Math.min(settledKb, heldKb);
                     }
                 }
+                // hideAt 只在「由有键盘变为无」的那一刻设置（所有路径）
+                if (rawKb == 0 && heldKb > 0) {
+                    hideAt = now;
+                }
                 heldKb = rawKb;
                 heldSince = now;
                 heldMs = 0L;
@@ -1674,43 +1689,60 @@ public class ChatActivity extends Activity {
             }
 
             boolean suppressed = false;
-            if (Build.VERSION.SDK_INT >= 30 && imeWorks) {
-                if (rawKb == 0) {
-                    hideAt = now;
-                    try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
-                } else {
-                    int bumpLimit = (int) (screenH * 0.08f);
-                    if (settledKb > 0 && rawKb > settledKb
-                            && hideAt > 0L && now - hideAt < 1500L
-                            && (rawKb - settledKb) <= bumpLimit) {
-                        suppressed = true;
-                        long delay = Math.max(0L, hideAt + 1500L - now);
-                        try {
-                            root.removeCallbacks(kbRecheck);
-                            root.postDelayed(kbRecheck, delay);
-                        } catch (Throwable ignored) {}
-                        kb = settledKb;
-                    }
+            int useKb = rawKb;
+            if (rawKb > 0) {
+                int bumpLimit = (int) (screenH * 0.08f);
+                if (settledKb > 0 && rawKb > settledKb
+                        && hideAt > 0L && now - hideAt < 1500L
+                        && (rawKb - settledKb) <= bumpLimit) {
+                    suppressed = true;
+                    long delay = Math.max(0L, hideAt + 1500L - now);
+                    try {
+                        root.removeCallbacks(kbRecheck);
+                        root.postDelayed(kbRecheck, delay);
+                    } catch (Throwable ignored) {}
+                    useKb = settledKb;
                 }
             }
 
-            int gapBottom = Math.max(0, screenH - rootBottom);
-            int pad = Math.max(0, kb - gapBottom);
+            int pad = Math.max(0, useKb);
+
+            // 收起后约 400ms 内保持底部边距，避免键盘透明区仍吃触摸
+            boolean holding = false;
+            long holdLeft = 0L;
+            long heldFor = 0L;
+            if (rawKb == 0 && kbPad > 0 && hideAt > 0L && now - hideAt < KB_HOLD_MS) {
+                holding = true;
+                holdLeft = hideAt + KB_HOLD_MS - now;
+                pad = kbPad;
+                try {
+                    root.removeCallbacks(kbRecheck);
+                    root.postDelayed(kbRecheck, Math.max(1L, holdLeft));
+                } catch (Throwable ignored) {}
+            } else if (rawKb == 0 && hideAt > 0L) {
+                heldFor = now - hideAt;
+                // 保持期已过：允许清零；不要在保持期间 removeCallbacks
+            }
 
             if (pad != kbPad) {
                 try {
+                    String holdExtra = holding
+                            ? (" 保持=是 hold=" + holdLeft)
+                            : (rawKb == 0 && heldFor > 0L
+                                    ? (" 保持=否 保持了=" + heldFor + "毫秒")
+                                    : " 保持=否");
                     Logx.INSTANCE.add("[键盘] ime=" + ime + " 屏幕底距=" + gapBottom
-                            + " kb=" + kb + " pad=" + pad + " SDK=" + Build.VERSION.SDK_INT
+                            + " overlap=" + useKb + " pad=" + pad + " SDK=" + Build.VERSION.SDK_INT
                             + " 来源=" + source + " imeWorks=" + imeWorks
                             + " imeKb=" + imeKb + " visKb=" + visKb
+                            + " imeOverlap=" + imeOverlap + " visOverlap=" + visOverlap
                             + " 压制=" + (suppressed ? "是" : "否")
                             + " settled=" + settledKb
-                            + " held=" + heldMs + "毫秒");
+                            + " held=" + heldMs + "毫秒"
+                            + holdExtra);
                 } catch (Throwable ignored) {}
                 kbPad = pad;
                 updateWebViewTopMargin();
-            } else if (rawKb == 0) {
-                try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {
         }
