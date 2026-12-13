@@ -472,6 +472,51 @@ class MainActivity : Activity() {
             tvSplash.text = SplashStore.statusText(this)
             Toast.makeText(this, "已清除启动图", Toast.LENGTH_SHORT).show()
         })
+        rowSplash.addView(button("链接") {
+            try {
+                val et = android.widget.EditText(this)
+                et.inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+                et.setSingleLine(true)
+                et.hint = "https://..."
+                val cur = try { SplashLink.getUrl(this) } catch (_: Throwable) { "" }
+                if (cur.isNotBlank()) et.setText(cur)
+                val dlg = android.app.AlertDialog.Builder(this)
+                    .setTitle("启动图链接")
+                    .setView(et)
+                    .setPositiveButton("确定", null)
+                    .setNegativeButton("取消", null)
+                    .create()
+                dlg.setOnShowListener {
+                    dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        val u = et.text?.toString()?.trim() ?: ""
+                        if (!u.startsWith("http://") && !u.startsWith("https://")) {
+                            Toast.makeText(this, "链接必须以 http 或 https 开头", Toast.LENGTH_SHORT).show()
+                            return@setOnClickListener
+                        }
+                        dlg.dismiss()
+                        Toast.makeText(this, "正在下载", Toast.LENGTH_SHORT).show()
+                        SplashLink.fetchNow(this, u) { ok, msg ->
+                            try {
+                                if (ok) {
+                                    if (msg == "未变化") {
+                                        Toast.makeText(this, "启动图未变化", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(this, "启动图已更新 $msg", Toast.LENGTH_SHORT).show()
+                                    }
+                                } else {
+                                    Toast.makeText(this, "下载失败：$msg", Toast.LENGTH_SHORT).show()
+                                }
+                                tvSplashView?.text = SplashStore.statusText(this)
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
+                dlg.show()
+            } catch (e: Throwable) {
+                Toast.makeText(this, "无法打开", Toast.LENGTH_SHORT).show()
+                Logx.add("启动图链接弹窗失败 ${e.javaClass.simpleName}")
+            }
+        })
         root.addView(rowSplash)
 
         val pinTip = TextView(this)
