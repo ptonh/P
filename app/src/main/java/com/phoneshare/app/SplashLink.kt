@@ -11,9 +11,10 @@ import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.locks.ReentrantLock
 
 /**
- * 启动图链接：冷启动后台检查并更新本地 splash.jpg。
+ * 启动图链接：冷启动 / 设置页后台检查并更新本地 splash.jpg。
  * 不阻塞 UI；完整 URL 不写日志（只写 host）。
  */
 object SplashLink {
@@ -25,6 +26,7 @@ object SplashLink {
     private const val KEY_RESULT = "lastResult"
     private const val MAX_BYTES = 15 * 1024 * 1024
     private const val MAX_REDIRECTS = 5
+    private val fetchLock = ReentrantLock()
 
     fun getUrl(ctx: Context): String =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_URL, "") ?: ""
@@ -32,9 +34,14 @@ object SplashLink {
     fun hasUrl(ctx: Context): Boolean = getUrl(ctx).isNotBlank()
 
     fun saveUrl(ctx: Context, url: String) {
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_URL, url.trim())
-            .apply()
+        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val old = p.getString(KEY_URL, "") ?: ""
+        val nu = url.trim()
+        val ed = p.edit().putString(KEY_URL, nu)
+        if (old != nu) {
+            ed.putString(KEY_ETAG, "").putString(KEY_LASTMOD, "")
+        }
+        ed.apply()
     }
 
     fun clear(ctx: Context) {
@@ -54,26 +61,22 @@ object SplashLink {
         return "\n来源：链接 $host\n上次检查：$time $res"
     }
 
-    /** 冷启动：有链接则后台检查一次（调用方保证进程内只调一次） */
     fun checkOnColdStart(ctx: Context) {
         val app = ctx.applicationContext
         if (!hasUrl(app)) return
         Thread {
             try {
-                runFetch(app, fromUser = false, onDone = null)
+                runFetch(app, onDone = null)
             } catch (_: Throwable) {}
         }.start()
     }
 
-    /**
-     * 用户点确定后立即下载。onDone 在主线程回调：null=失败原因字符串，非空=成功 "宽x高"
-     */
     fun fetchNow(ctx: Context, url: String, onDone: (ok: Boolean, msg: String) -> Unit) {
         val app = ctx.applicationContext
         saveUrl(app, url)
         Thread {
             try {
-                runFetch(app, fromUser = true) { ok, msg ->
+                runFetch(app) { ok, msg ->
                     Handler(Looper.getMainLooper()).post {
                         try { onDone(ok, msg) } catch (_: Throwable) {}
                     }
@@ -86,14 +89,28 @@ object SplashLink {
         }.start()
     }
 
-    private fun runFetch(ctx: Context, fromUser: Boolean, onDone: ((Boolean, String) -> Unit)?) {
+    private fun runFetch(ctx: Context, onDone: ((Boolean, String) -> Unit)?) {
+        // 同一时刻只跑一个下载，避免共用临时文件互相覆盖
+        if (!fetchLock.tryLock()) {
+            log("跳过 原因=并发")
+            onDone?.invoke(false, "连接失败")
+            return
+        }
+        try {
+            runFetchLocked(ctx, onDone)
+        } finally {
+            try { fetchLock.unlock() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun runFetchLocked(ctx: Context, onDone: ((Boolean, String) -> Unit)?) {
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val urlStr = p.getString(KEY_URL, "")?.trim() ?: ""
         val t0 = System.currentTimeMillis()
         val host = try { URL(urlStr).host ?: "?" } catch (_: Throwable) { "?" }
         log("开始 host=$host")
         if (!urlStr.startsWith("http://") && !urlStr.startsWith("https://")) {
-            finish(ctx, false, "网址无效", t0, onDone)
+            finishOnce(ctx, false, "网址无效", t0, onDone)
             return
         }
         var current = urlStr
@@ -112,31 +129,36 @@ object SplashLink {
                     if (lastMod.isNotBlank()) setRequestProperty("If-Modified-Since", lastMod)
                 }
                 val code = try { c.responseCode } catch (e: Throwable) {
-                    c.disconnect()
+                    try { c.disconnect() } catch (_: Throwable) {}
                     val reason = if (e.message?.contains("timeout", true) == true) "超时" else "连接失败"
-                    finish(ctx, false, reason, t0, onDone)
+                    finishOnce(ctx, false, reason, t0, onDone)
                     return
                 }
                 if (code == 304) {
-                    c.disconnect()
-                    finish(ctx, true, "未变化", t0, onDone, unchanged = true)
+                    try { c.disconnect() } catch (_: Throwable) {}
+                    finishOnce(ctx, true, "未变化", t0, onDone, unchanged = true)
                     return
                 }
                 if (code in 301..308) {
                     val loc = c.getHeaderField("Location")
-                    c.disconnect()
+                    try { c.disconnect() } catch (_: Throwable) {}
                     if (loc.isNullOrBlank() || redirects >= MAX_REDIRECTS) {
-                        finish(ctx, false, "连接失败", t0, onDone)
+                        finishOnce(ctx, false, "连接失败", t0, onDone)
                         return
                     }
                     val next = try {
                         URL(URL(current), loc).toString()
                     } catch (_: Throwable) {
-                        finish(ctx, false, "连接失败", t0, onDone)
+                        finishOnce(ctx, false, "连接失败", t0, onDone)
                         return
                     }
                     if (!next.startsWith("http://") && !next.startsWith("https://")) {
-                        finish(ctx, false, "连接失败", t0, onDone)
+                        finishOnce(ctx, false, "连接失败", t0, onDone)
+                        return
+                    }
+                    // 禁止 https 降级到 http
+                    if (current.startsWith("https://") && next.startsWith("http://")) {
+                        finishOnce(ctx, false, "连接失败", t0, onDone)
                         return
                     }
                     current = next
@@ -144,21 +166,23 @@ object SplashLink {
                     continue
                 }
                 if (code !in 200..299) {
-                    c.disconnect()
-                    finish(ctx, false, "状态码$code", t0, onDone)
+                    try { c.disconnect() } catch (_: Throwable) {}
+                    finishOnce(ctx, false, "状态码$code", t0, onDone)
                     return
                 }
                 val cl = c.contentLengthLong
                 if (cl > MAX_BYTES) {
-                    c.disconnect()
-                    finish(ctx, false, "过大", t0, onDone)
+                    try { c.disconnect() } catch (_: Throwable) {}
+                    finishOnce(ctx, false, "过大", t0, onDone)
                     return
                 }
                 val newEtag = c.getHeaderField("ETag") ?: ""
                 val newLast = c.getHeaderField("Last-Modified") ?: ""
                 val tmp = File(ctx.cacheDir, "splash_link_dl.tmp")
+                var tooBig = false
+                var ioFail: String? = null
+                var total = 0L
                 try {
-                    var total = 0L
                     c.inputStream.use { ins ->
                         FileOutputStream(tmp).use { outs ->
                             val buf = ByteArray(64 * 1024)
@@ -167,54 +191,59 @@ object SplashLink {
                                 if (n < 0) break
                                 total += n
                                 if (total > MAX_BYTES) {
-                                    c.disconnect()
-                                    try { tmp.delete() } catch (_: Throwable) {}
-                                    finish(ctx, false, "过大", t0, onDone)
-                                    return
+                                    tooBig = true
+                                    break
                                 }
                                 outs.write(buf, 0, n)
                             }
                         }
                     }
-                    c.disconnect()
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeFile(tmp.absolutePath, bounds)
-                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                        try { tmp.delete() } catch (_: Throwable) {}
-                        finish(ctx, false, "不是图片", t0, onDone)
-                        return
-                    }
-                    val info = SplashStore.saveFromFile(ctx, tmp)
-                    try { tmp.delete() } catch (_: Throwable) {}
-                    if (info == null) {
-                        finish(ctx, false, "保存失败", t0, onDone)
-                        return
-                    }
-                    p.edit()
-                        .putString(KEY_ETAG, newEtag)
-                        .putString(KEY_LASTMOD, newLast)
-                        .apply()
-                    val ms = System.currentTimeMillis() - t0
-                    log("结果=成功 $info 字节数=$total 用时${ms}毫秒")
-                    p.edit().putLong(KEY_CHECK_AT, System.currentTimeMillis())
-                        .putString(KEY_RESULT, "成功 $info").apply()
-                    onDone?.invoke(true, info)
-                    return
                 } catch (e: Throwable) {
+                    ioFail = if (e.message?.contains("timeout", true) == true) "超时" else "连接失败"
+                } finally {
                     try { c.disconnect() } catch (_: Throwable) {}
+                }
+                if (tooBig) {
                     try { tmp.delete() } catch (_: Throwable) {}
-                    val reason = if (e.message?.contains("timeout", true) == true) "超时" else "连接失败"
-                    finish(ctx, false, reason, t0, onDone)
+                    finishOnce(ctx, false, "过大", t0, onDone)
                     return
                 }
+                if (ioFail != null) {
+                    try { tmp.delete() } catch (_: Throwable) {}
+                    finishOnce(ctx, false, ioFail, t0, onDone)
+                    return
+                }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(tmp.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    try { tmp.delete() } catch (_: Throwable) {}
+                    finishOnce(ctx, false, "不是图片", t0, onDone)
+                    return
+                }
+                val info = SplashStore.saveFromFile(ctx, tmp)
+                try { tmp.delete() } catch (_: Throwable) {}
+                if (info == null) {
+                    finishOnce(ctx, false, "保存失败", t0, onDone)
+                    return
+                }
+                p.edit()
+                    .putString(KEY_ETAG, newEtag)
+                    .putString(KEY_LASTMOD, newLast)
+                    .apply()
+                val ms = System.currentTimeMillis() - t0
+                log("结果=成功 $info 字节数=$total 用时${ms}毫秒")
+                p.edit().putLong(KEY_CHECK_AT, System.currentTimeMillis())
+                    .putString(KEY_RESULT, "成功 $info").apply()
+                onDone?.invoke(true, info)
+                return
             }
         } catch (e: Throwable) {
             val reason = if (e.message?.contains("timeout", true) == true) "超时" else "连接失败"
-            finish(ctx, false, reason, t0, onDone)
+            finishOnce(ctx, false, reason, t0, onDone)
         }
     }
 
-    private fun finish(
+    private fun finishOnce(
         ctx: Context,
         ok: Boolean,
         msg: String,
@@ -231,7 +260,6 @@ object SplashLink {
                 .apply()
             onDone?.invoke(true, "未变化")
         } else if (ok) {
-            // success already logged
             onDone?.invoke(true, msg)
         } else {
             log("结果=失败 原因=$msg 用时${ms}毫秒")
