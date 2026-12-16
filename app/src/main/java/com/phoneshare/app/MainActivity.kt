@@ -53,7 +53,6 @@ class MainActivity : Activity() {
     }
     private val REQ_CAPTURE = 1001
     private val REQ_NOTI = 1002
-    private val REQ_NOTI_PREP = 1003
     private val REQ_SPLASH = 1004
     private val REQ_CROP = 1005
     private val REQ_CALL_PERM = 1005
@@ -63,7 +62,9 @@ class MainActivity : Activity() {
     private lateinit var etRoom: EditText
     private lateinit var etPin: EditText
     private lateinit var spQuality: Spinner
-    private lateinit var tvLog: TextView
+    private var logDlgTv: TextView? = null
+    private var logDlgScroll: ScrollView? = null
+    private var logDialog: android.app.AlertDialog? = null
     private var cbLiveHold: android.widget.CheckBox? = null
     private var cbLiveCpuBox: android.widget.CheckBox? = null
     private var cbSchedBox: android.widget.CheckBox? = null
@@ -71,13 +72,7 @@ class MainActivity : Activity() {
     private var etSchedIdleBox: EditText? = null
     private var etSchedTimesBox: EditText? = null
     @Volatile private var suppressSchedCb = false
-    private lateinit var scroll: ScrollView
     private lateinit var tvStatus: TextView
-    private lateinit var btnPrepA: Button
-    private lateinit var btnPrepT: Button
-    private lateinit var btnPrepL: Button
-    private lateinit var btnPrepP: Button
-    private lateinit var btnPrepMi: Button
     private var autoMode = false
     /** 唤醒共享启动后，在 onResume 里退后台 */
     private var backAfterWake = false
@@ -112,10 +107,82 @@ class MainActivity : Activity() {
     private fun button(text: String, onClick: () -> Unit): Button {
         val b = Button(this)
         b.text = text
+        b.setSingleLine(true)
+        b.textSize = 13f
         b.setOnClickListener { onClick() }
         val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         b.layoutParams = lp
         return b
+    }
+
+    private fun copyLogToClipboard() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val sched = try { SchedLog.dump(this) } catch (_: Throwable) { "" }
+        val mem = try { Logx.all() } catch (_: Throwable) { "" }
+        val disk = try { PollDiag.tail(300) } catch (_: Throwable) { "" }
+        val sb = StringBuilder()
+        if (sched.isNotEmpty()) {
+            sb.append("==== 定时记录 ====\n").append(sched).append("\n")
+        }
+        sb.append(mem)
+        if (disk.isNotEmpty()) {
+            sb.append("\n---- 以下是落盘的轮询诊断（进程重启也不丢）----\n").append(disk)
+        }
+        cm.setPrimaryClip(ClipData.newPlainText("log", sb.toString()))
+        Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showLogDialog() {
+        try {
+            if (logDialog?.isShowing == true) return
+            val box = LinearLayout(this)
+            box.orientation = LinearLayout.VERTICAL
+            box.fitsSystemWindows = true
+            val top = LinearLayout(this)
+            top.orientation = LinearLayout.HORIZONTAL
+            top.addView(button("复制") { copyLogToClipboard() })
+            top.addView(button("关闭") { try { logDialog?.dismiss() } catch (_: Throwable) {} })
+            box.addView(top)
+            val tv = TextView(this)
+            tv.textSize = 12f
+            tv.typeface = android.graphics.Typeface.MONOSPACE
+            tv.setTextIsSelectable(false)
+            tv.text = try { Logx.all() + "\n" } catch (_: Throwable) { "" }
+            val sc = ScrollView(this)
+            sc.addView(tv)
+            sc.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            box.addView(sc)
+            logDlgTv = tv
+            logDlgScroll = sc
+            val dlg = android.app.AlertDialog.Builder(this).setView(box).create()
+            logDialog = dlg
+            dlg.setOnDismissListener {
+                logDlgTv = null
+                logDlgScroll = null
+                logDialog = null
+            }
+            dlg.setOnShowListener {
+                try {
+                    dlg.window?.setFlags(
+                        WindowManager.LayoutParams.FLAG_SECURE,
+                        WindowManager.LayoutParams.FLAG_SECURE)
+                    dlg.window?.setLayout(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT)
+                } catch (_: Throwable) {}
+                sc.post {
+                    try {
+                        val child = sc.getChildAt(0)
+                        if (child != null) sc.scrollTo(0, child.height)
+                    } catch (_: Throwable) {}
+                }
+            }
+            dlg.show()
+        } catch (e: Throwable) {
+            Toast.makeText(this, "无法打开日志", Toast.LENGTH_SHORT).show()
+            Logx.add("查看日志失败 ${e.javaClass.simpleName}")
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -135,7 +202,7 @@ class MainActivity : Activity() {
         root.addView(title)
 
         val hint = TextView(this)
-        hint.text = "用法：手机先点“开始共享”，再用电脑或另一台手机打开网页，进入同一个房间。"
+        hint.text = "先点“开始共享”，再用另一台设备打开网页进入同一房间"
         hint.textSize = 13f
         root.addView(hint)
 
@@ -160,23 +227,13 @@ class MainActivity : Activity() {
         row.orientation = LinearLayout.HORIZONTAL
         row.addView(button("开始共享") { onStartClicked() })
         row.addView(button("停止") { startService(Intent(this, ShareService::class.java).setAction(ShareService.ACTION_STOP)) })
-        row.addView(button("复制日志") {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val sched = try { SchedLog.dump(this) } catch (_: Throwable) { "" }
-            val mem = try { Logx.all() } catch (_: Throwable) { "" }
-            val disk = try { PollDiag.tail(300) } catch (_: Throwable) { "" }
-            val sb = StringBuilder()
-            if (sched.isNotEmpty()) {
-                sb.append("==== 定时记录 ====\n").append(sched).append("\n")
-            }
-            sb.append(mem)
-            if (disk.isNotEmpty()) {
-                sb.append("\n---- 以下是落盘的轮询诊断（进程重启也不丢）----\n").append(disk)
-            }
-            cm.setPrimaryClip(ClipData.newPlainText("log", sb.toString()))
-            Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
-        })
         root.addView(row)
+
+        val rowLog = LinearLayout(this)
+        rowLog.orientation = LinearLayout.HORIZONTAL
+        rowLog.addView(button("查看日志") { showLogDialog() })
+        rowLog.addView(button("复制日志") { copyLogToClipboard() })
+        root.addView(rowLog)
 
         val row2 = LinearLayout(this)
         row2.orientation = LinearLayout.HORIZONTAL
@@ -186,67 +243,10 @@ class MainActivity : Activity() {
         root.addView(row2)
 
         val tip = TextView(this)
-        tip.text = "安卓13以上通过浏览器/Release安装的应用，开启无障碍前请先到「应用信息 → 右上角 ⋮ → 允许受限制的设置」。"
+        tip.text = "安卓13+：开无障碍前，先在应用信息 ⋮ 里点“允许受限制的设置”"
         tip.textSize = 12f
         root.addView(tip)
 
-        val prepTitle = TextView(this)
-        prepTitle.text = "远程控制准备"
-        prepTitle.textSize = 16f
-        root.addView(prepTitle)
-        btnPrepA = Button(this)
-        btnPrepA.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        btnPrepA.setOnClickListener { ControlHandler.openSettings(this) }
-        root.addView(btnPrepA)
-        btnPrepT = Button(this)
-        btnPrepT.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        btnPrepT.setOnClickListener {
-            if (Build.VERSION.SDK_INT >= 33) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTI_PREP)
-            } else {
-                try {
-                    val i = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                        .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-                    startActivity(i)
-                } catch (_: Throwable) {
-                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-                }
-            }
-        }
-        root.addView(btnPrepT)
-        btnPrepL = Button(this)
-        btnPrepL.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        btnPrepL.setOnClickListener {
-            try {
-                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            } catch (_: Throwable) {
-                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-            }
-        }
-        root.addView(btnPrepL)
-        btnPrepP = Button(this)
-        btnPrepP.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        btnPrepP.setOnClickListener {
-            try { etPin.requestFocus() } catch (_: Throwable) {}
-        }
-        root.addView(btnPrepP)
-        val miTip = TextView(this)
-        miTip.text = "请在本应用权限页手动打开：后台弹出界面、锁屏显示、自启动"
-        miTip.textSize = 12f
-        root.addView(miTip)
-        btnPrepMi = Button(this)
-        btnPrepMi.text = "小米专有权限 · 去设置"
-        btnPrepMi.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        btnPrepMi.setOnClickListener {
-            try {
-                val i = Intent("miui.intent.action.APP_PERM_EDITOR")
-                i.putExtra("extra_pkgname", packageName)
-                startActivity(i)
-            } catch (_: Throwable) {
-                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-            }
-        }
-        root.addView(btnPrepMi)
 
         val appPrefs = getSharedPreferences(DeviceReg.PREFS, Context.MODE_PRIVATE)
         ControlHandler.init(applicationContext)
@@ -304,7 +304,7 @@ class MainActivity : Activity() {
         cbCall.isChecked = DeviceReg.isCallAllowed(this)
         root.addView(cbCall)
         val tipCall = TextView(this)
-        tipCall.text = "开着时，同账号可以从控制页让本机直接开始语音或视频（会亮屏、开麦克风 / 摄像头，通知栏会显示）；默认开，需要先授权麦克风和摄像头。小米手机请在应用权限里打开『锁屏显示』『后台弹出界面』，否则锁屏时语音 / 视频无法接通"
+        tipCall.text = "同账号可远程发起语音/视频，会亮屏并开麦克风/摄像头。小米需开『锁屏显示』『后台弹出界面』"
         tipCall.textSize = 11f
         root.addView(tipCall)
         val btnAppPerm = Button(this)
@@ -345,7 +345,7 @@ class MainActivity : Activity() {
         cbLiveHold = cbLive
         root.addView(cbLive)
         val tipLive = TextView(this)
-        tipLive.text = "锁屏时可能更快收到唤醒和消息，会稍微多耗一点电；仅在「允许被远程唤醒」开着时生效"
+        tipLive.text = "锁屏时更快收到唤醒和消息，略耗电；需开着「允许被远程唤醒」"
         tipLive.textSize = 11f
         root.addView(tipLive)
         val cbLiveCpu = CheckBox(this)
@@ -354,7 +354,7 @@ class MainActivity : Activity() {
         cbLiveCpuBox = cbLiveCpu
         root.addView(cbLiveCpu)
         val tipCpu = TextView(this)
-        tipCpu.text = "灭屏也不让 CPU 深睡，最稳但明显更耗电；只在「实时连接」开着时生效"
+        tipCpu.text = "灭屏也不让CPU深睡，最稳但很耗电；需开着「实时连接」"
         tipCpu.textSize = 11f
         root.addView(tipCpu)
         cbLive.setOnCheckedChangeListener { _, on ->
@@ -374,7 +374,7 @@ class MainActivity : Activity() {
         cbSchedBox = cbSched
         root.addView(cbSched)
         val tipSched = TextView(this)
-        tipSched.text = "开启后软件不常驻，只在定时启动的几分钟里工作；其余时间无法被远程唤醒，也收不到消息提醒"
+        tipSched.text = "开启后不常驻，只在定时的几分钟内工作；其余时间无法被远程唤醒、收不到提醒"
         tipSched.textSize = 11f
         root.addView(tipSched)
         val etSchedH = field("定时间隔（小时，1～12，默认4）", false)
@@ -561,25 +561,6 @@ class MainActivity : Activity() {
         tvStatus.textSize = 13f
         root.addView(tvStatus)
 
-        tvLog = TextView(this)
-        tvLog.textSize = 12f
-        tvLog.typeface = android.graphics.Typeface.MONOSPACE
-        tvLog.setTextIsSelectable(true)
-        scroll = ScrollView(this)
-        scroll.addView(tvLog)
-        // 固定高度，避免占满剩余空间导致 PIN 被挤出屏外；外层 pageScroll 负责整页滚动
-        scroll.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200))
-        // 嵌套滚动：手指在日志区时禁止外层抢事件
-        scroll.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN ->
-                    v.parent?.requestDisallowInterceptTouchEvent(true)
-                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
-                    v.parent?.requestDisallowInterceptTouchEvent(false)
-            }
-            false
-        }
-        root.addView(scroll)
 
         pageScroll = ScrollView(this)
         pageScroll.isFillViewport = true
@@ -604,7 +585,6 @@ class MainActivity : Activity() {
             }
         } catch (_: Throwable) {}
         setContentView(pageScroll)
-        refreshPrepChecklist()
         try {
             if (DeviceReg.isCallAllowed(this)) {
                 val need = ArrayList<String>()
@@ -774,16 +754,18 @@ class MainActivity : Activity() {
             PollService.noteUserPresent()
         } catch (_: Throwable) {}
         ControlHandler.addStateListener(stateListener)
-        refreshPrepChecklist()
         maybeBackAfterWake("onResume")
-        tvLog.text = Logx.all() + "\n"
-        scrollToEnd()
         updateStatus()
         Logx.listener = { line ->
             runOnUiThread {
-                val stick = isNearBottom()
-                tvLog.append(line + "\n")
-                if (stick) scrollToEnd()
+                val tv = logDlgTv
+                val sc = logDlgScroll
+                if (tv != null && sc != null) {
+                    val stick = isNearBottom()
+                    tv.append(line + "
+")
+                    if (stick) scrollToEnd()
+                }
                 updateStatus()
             }
         }
@@ -866,9 +848,10 @@ class MainActivity : Activity() {
     }
 
     private fun isNearBottom(): Boolean {
+        val sc = logDlgScroll ?: return false
         return try {
-            val child = scroll.getChildAt(0) ?: return true
-            val gap = child.bottom - (scroll.height + scroll.scrollY)
+            val child = sc.getChildAt(0) ?: return true
+            val gap = child.bottom - (sc.height + sc.scrollY)
             gap <= dp(48)
         } catch (_: Throwable) {
             true
@@ -876,7 +859,13 @@ class MainActivity : Activity() {
     }
 
     private fun scrollToEnd() {
-        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+        val sc = logDlgScroll ?: return
+        sc.post {
+            try {
+                val child = sc.getChildAt(0)
+                if (child != null) sc.scrollTo(0, child.height)
+            } catch (_: Throwable) {}
+        }
     }
 
     // ----- 开始 -----
@@ -927,23 +916,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refreshPrepChecklist() {
-        if (!::btnPrepA.isInitialized) return
-        val a = ControlHandler.serviceEnabled()
-        btnPrepA.text = if (a) "无障碍服务 · 已开" else "无障碍服务 · 未开启，点此开启"
-        val tOk = try { NotificationManagerCompat.from(this).areNotificationsEnabled() } catch (_: Throwable) { false }
-        btnPrepT.text = if (tOk) "通知权限 · 已开" else "通知权限 · 未开启，点此开启"
-        val lOk = Settings.canDrawOverlays(this)
-        btnPrepL.text = if (lOk) "悬浮窗权限 · 已开" else "悬浮窗权限 · 未开启，点此开启"
-        val pOk = PinStore.has(this)
-        btnPrepP.text = if (pOk) "解锁 PIN · 已保存" else "解锁 PIN · 未保存，点此设置"
-    }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         when (requestCode) {
             REQ_NOTI -> launchCapture()
-            REQ_NOTI_PREP -> refreshPrepChecklist()
             REQ_CALL_PERM -> Logx.add("通话权限：" + permissions.indices.joinToString("，") { permissions[it].substringAfterLast('.') + if (grantResults.getOrNull(it) == PackageManager.PERMISSION_GRANTED) "已授权" else "被拒绝" })
         }
     }

@@ -30,6 +30,7 @@ class ShareService : Service() {
         const val ACTION_STOP = "com.phoneshare.app.STOP"
         const val ACTION_REVOKE = "com.phoneshare.app.REVOKE"
         const val ACTION_NATIVE = "com.phoneshare.app.NATIVE"
+        const val ACTION_NATIVE_CAM = "com.phoneshare.app.NATIVE_CAM"
         const val ACTION_REFRESH = "com.phoneshare.app.REFRESH"
         /** 远程语音 / 视频通话（不需要录屏授权）。extras：base / auth / room / short / kbps / video */
         const val ACTION_CALL = "com.phoneshare.app.CALL"
@@ -50,6 +51,11 @@ class ShareService : Service() {
         fun startForNative(ctx: Context, data: Intent) {
             val i = Intent(ctx, ShareService::class.java).setAction(ACTION_NATIVE)
             i.putExtra("data", data)
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+        }
+
+        fun startForNativeCam(ctx: Context) {
+            val i = Intent(ctx, ShareService::class.java).setAction(ACTION_NATIVE_CAM)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
@@ -136,20 +142,21 @@ class ShareService : Service() {
         if (intent?.action == ACTION_CALL) return startCall(intent ?: return START_NOT_STICKY)
 
         val isNative = intent?.action == ACTION_NATIVE
-        if (!startFg(isNative)) {
-            Logx.add("ShareService: 无法进入前台，放弃启动")
-            if (isNative) {
+        val isNativeCam = intent?.action == ACTION_NATIVE_CAM
+        if (isNative || isNativeCam) {
+            val okFg = if (isNativeCam) startFgCam() else startFg(true)
+            if (!okFg) {
+                Logx.add("ShareService: 无法进入前台，放弃启动")
                 try { NativeShare.failStart() } catch (_: Throwable) {}
+                stopSelf()
+                return START_NOT_STICKY
             }
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        acquireWake()
-
-        if (isNative) {
+            acquireWake()
             nativeMode = true
             running = true
-            ControlHandler.addStateListener(stateListener)
+            if (!isNativeCam) {
+                ControlHandler.addStateListener(stateListener)
+            }
             try { NativeShare.onServiceReady() } catch (e: Throwable) {
                 Logx.add("ShareService: onServiceReady 失败 " + e.message)
             }
@@ -552,6 +559,31 @@ class ShareService : Service() {
             b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
         return b.build()
+    }
+
+    private fun startFgCam(): Boolean {
+        val n = try { buildNotification(false) } catch (_: Throwable) {
+            Notification.Builder(this, CHANNEL_ID).setContentTitle("摄像头共享").setSmallIcon(android.R.drawable.ic_menu_camera).build()
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                startForeground(NOTI_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+            } else {
+                @Suppress("DEPRECATION")
+                startForeground(NOTI_ID, n)
+            }
+            true
+        } catch (e: Throwable) {
+            Logx.add("ShareService startFgCam 失败: " + e.message)
+            try {
+                @Suppress("DEPRECATION")
+                startForeground(NOTI_ID, n)
+                true
+            } catch (e2: Throwable) {
+                Logx.add("ShareService startFgCam 全部失败: " + e2.message)
+                false
+            }
+        }
     }
 
     private fun startFg(native: Boolean = false): Boolean {

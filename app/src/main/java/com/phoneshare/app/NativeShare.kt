@@ -1,6 +1,13 @@
 package com.phoneshare.app
 
 import android.content.Context
+import org.webrtc.SurfaceViewRenderer
+import org.webrtc.RendererCommon
+import android.widget.FrameLayout
+import android.view.ViewGroup
+import android.view.View
+import android.view.Gravity
+import android.app.Activity
 import android.content.Intent
 import android.media.projection.MediaProjection
 import android.os.Handler
@@ -19,6 +26,7 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpParameters
 import org.webrtc.RtpTransceiver
 import org.webrtc.ScreenCapturerAndroid
+import org.webrtc.VideoCapturer
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
@@ -46,7 +54,22 @@ object NativeShare {
     @Volatile private var factory: PeerConnectionFactory? = null
     @Volatile private var helper: SurfaceTextureHelper? = null
     @Volatile private var source: VideoSource? = null
-    @Volatile private var capturer: ScreenCapturerAndroid? = null
+    @Volatile private var capturer: VideoCapturer? = null
+    @Volatile private var zoomCapturer: ZoomCameraCapturer? = null
+    @Volatile private var camMode = false
+    @Volatile private var camFacing = "back"
+    @Volatile private var camShortSide = 720
+    @Volatile private var camFps = 30
+    @Volatile private var lastZoomLogAt = 0L
+    @Volatile private var previewRenderer: SurfaceViewRenderer? = null
+    @Volatile private var previewAttached = false
+    private var lastPrevX = Float.NaN
+    private var lastPrevY = Float.NaN
+    private var lastPrevW = Float.NaN
+    private var lastPrevH = Float.NaN
+    private var lastPrevFit = ""
+    private var lastPrevLogAt = 0L
+    private var pendingPreview: JSONObject? = null
     @Volatile private var track: VideoTrack? = null
     @Volatile private var pc: PeerConnection? = null
     @Volatile private var capturerRunning = false
@@ -223,6 +246,11 @@ object NativeShare {
 
     /** ShareService 前台就绪后调用 */
     fun onServiceReady() {
+        if (camMode) {
+            onCamServiceReady()
+            return
+        }
+
         val ctx = appCtx ?: return
         val data = pendingProjData ?: return
         pendingProjData = null
@@ -283,6 +311,334 @@ object NativeShare {
             list.add(b.createIceServer())
         }
         iceServers = list
+    }
+
+
+    /** 页面 startCam：准备 ICE 后等前台服务（CAMERA）再采摄像头 */
+    fun startCam(ctx: Context, facing: String, shortSide: Int, fps: Int) {
+        appCtx = ctx.applicationContext
+        if (capturerRunning) {
+            Logx.add("[摄像头原生] busy")
+            emit(JSONObject().put("t", "stopped").put("why", "cam:busy"))
+            return
+        }
+        camMode = true
+        camFacing = if (facing == "front") "front" else "back"
+        camShortSide = if (shortSide in 360..1080) shortSide else 720
+        camFps = if (fps in 15..60) fps else 30
+        try {
+            ShareService.startForNativeCam(ctx.applicationContext)
+        } catch (e: Throwable) {
+            Logx.add("[摄像头原生] 启动服务失败 ${e.message}")
+            camMode = false
+            emit(JSONObject().put("t", "stopped").put("why", "cam:service"))
+            return
+        }
+        serviceReadyTimeout?.let { main.removeCallbacks(it) }
+        val to = Runnable {
+            if (!capturerRunning && camMode) {
+                Logx.add("[摄像头原生] 服务就绪超时")
+                emit(JSONObject().put("t", "stopped").put("why", "cam:timeout"))
+                camMode = false
+                try { ShareService.stopNative(appCtx!!) } catch (_: Throwable) {}
+            }
+        }
+        serviceReadyTimeout = to
+        main.postDelayed(to, 5000)
+    }
+
+    fun onCamServiceReady() {
+        val ctx = appCtx ?: return
+        serviceReadyTimeout?.let { main.removeCallbacks(it) }
+        serviceReadyTimeout = null
+        if (!camMode) return
+        tryStartCamCapture(ctx, 0)
+    }
+
+    private fun isCamInUseError(e: Throwable): Boolean {
+        val m = (e.message ?: "") + " " + e.javaClass.simpleName
+        return m.contains("CAMERA_IN_USE", true)
+                || m.contains("InUse", true)
+                || m.contains("occupied", true)
+                || m.contains("higher-priority", true)
+                || (e is android.hardware.camera2.CameraAccessException
+                && (e as android.hardware.camera2.CameraAccessException).reason ==
+                android.hardware.camera2.CameraAccessException.CAMERA_IN_USE)
+    }
+
+    private fun tryStartCamCapture(ctx: Context, attempt: Int) {
+        if (!camMode) return
+        try {
+            startCamCapture(ctx)
+            // 若有挂起的预览参数，恢复
+            pendingPreview?.let {
+                try { applyCamPreview(null, it) } catch (_: Throwable) {}
+            }
+        } catch (e: Throwable) {
+            if (attempt < 6 && isCamInUseError(e)) {
+                Logx.add("[摄像头原生] 打开重试第 ${attempt + 1} 次（被占用）")
+                main.postDelayed({ tryStartCamCapture(ctx, attempt + 1) }, 150)
+            } else {
+                Logx.add("[摄像头原生] 采集失败 ${e.message}")
+                emit(JSONObject().put("t", "stopped").put("why", "cam:${e.message ?: "err"}"))
+                stopInternal("cam:fail")
+            }
+        }
+    }
+
+    fun setZoom(ratio: Float): String {
+        val zc = zoomCapturer ?: return "err:idle"
+        if (!camMode || !capturerRunning) return "err:idle"
+        val applied = zc.setZoom(ratio)
+        val now = SystemClock.uptimeMillis()
+        if (now - lastZoomLogAt >= 1000L) {
+            lastZoomLogAt = now
+            Logx.add("[摄像头原生] 设置倍率 ratio=$applied")
+        }
+        try {
+            val range = zc.zoomRange()
+            emit(JSONObject().put("t", "zoom")
+                .put("min", range.first.toDouble())
+                .put("max", range.second.toDouble())
+                .put("cur", applied.toDouble()))
+        } catch (_: Throwable) {}
+        return "ok"
+    }
+
+    fun switchCam(facing: String): String {
+        val zc = zoomCapturer ?: return "err:idle"
+        if (!camMode || !capturerRunning) return "err:idle"
+        val front = facing == "front"
+        main.post {
+            zc.switchFacing(front) { ok ->
+                if (!ok) {
+                    Logx.add("[摄像头原生] 切换摄像头失败")
+                    return@switchFacing
+                }
+                camFacing = if (front) "front" else "back"
+                Logx.add("[摄像头原生] 切换摄像头 facing=$camFacing")
+                try {
+                    val range = zc.zoomRange()
+                    emit(JSONObject()
+                        .put("t", "cam")
+                        .put("facing", camFacing)
+                        .put("w", capW)
+                        .put("h", capH)
+                        .put("zoom", JSONObject()
+                            .put("min", range.first.toDouble())
+                            .put("max", range.second.toDouble())
+                            .put("cur", zc.currentZoom().toDouble())))
+                    emit(JSONObject().put("t", "size").put("w", capW).put("h", capH))
+                } catch (_: Throwable) {}
+            }
+        }
+        return "ok"
+    }
+
+
+    /** 页面 camPreview：在 WebView 上叠原生预览 */
+    fun camPreview(act: Activity?, jo: JSONObject) {
+        if (!jo.optBoolean("on", false)) {
+            pendingPreview = null
+            hideCamPreview(release = false)
+            return
+        }
+        pendingPreview = jo
+        if (!camMode || !capturerRunning) {
+            // 采集尚未就绪，记下位置等 started 后
+            return
+        }
+        applyCamPreview(act, jo)
+    }
+
+    private fun applyCamPreview(actIn: Activity?, jo: JSONObject) {
+        var chat = actIn as? ChatActivity
+        if (chat == null) {
+            try { chat = ChatActivity.current?.get() } catch (_: Throwable) {}
+        }
+        if (chat == null) {
+            Logx.add("[预览] 无 ChatActivity")
+            return
+        }
+        if (chat.isSplashVisible()) {
+            hideCamPreview(release = false)
+            return
+        }
+        val root = chat.overlayRoot() ?: return
+        val wv = chat.chatWebView() ?: return
+        val dens = wv.resources.displayMetrics.density
+        val x = jo.optDouble("x", 0.0).toFloat()
+        val y = jo.optDouble("y", 0.0).toFloat()
+        val w = jo.optDouble("w", 0.0).toFloat()
+        val h = jo.optDouble("h", 0.0).toFloat()
+        if (w <= 0f || h <= 0f) return
+        val fit = jo.optString("fit", "cover")
+        val radius = jo.optDouble("radius", 0.0).toFloat()
+
+        val left = (wv.left + x * dens).toInt()
+        val top = (wv.top + y * dens).toInt()
+        val bw = (w * dens).toInt().coerceAtLeast(1)
+        val bh = (h * dens).toInt().coerceAtLeast(1)
+
+        val same = previewRenderer != null
+                && lastPrevX == x && lastPrevY == y && lastPrevW == w && lastPrevH == h
+                && lastPrevFit == fit
+        if (same) return
+
+        val eglBase = egl ?: return
+        var renderer = previewRenderer
+        if (renderer == null) {
+            renderer = SurfaceViewRenderer(chat)
+            try {
+                renderer.init(eglBase.eglBaseContext, null)
+            } catch (e: Throwable) {
+                Logx.add("[预览] init 失败 ${e.message}")
+                return
+            }
+            try { renderer.setZOrderMediaOverlay(true) } catch (_: Throwable) {}
+            try { renderer.setEnableHardwareScaler(true) } catch (_: Throwable) {}
+            renderer.isClickable = false
+            renderer.isFocusable = false
+            // 触摸穿透：不消费事件
+            renderer.setOnTouchListener { _, _ -> false }
+            previewRenderer = renderer
+            try {
+                track?.addSink(renderer)
+                previewAttached = true
+            } catch (e: Throwable) {
+                Logx.add("[预览] addSink ${e.message}")
+            }
+        }
+        try {
+            renderer.setMirror(camFacing == "front")
+        } catch (_: Throwable) {}
+        try {
+            val st = if (fit == "contain")
+                RendererCommon.ScalingType.SCALE_ASPECT_FIT
+            else
+                RendererCommon.ScalingType.SCALE_ASPECT_FILL
+            renderer.setScalingType(st)
+        } catch (_: Throwable) {}
+        if (radius > 0f) {
+            try {
+                val rPx = radius * dens
+                renderer.outlineProvider = object : android.view.ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, rPx)
+                    }
+                }
+                renderer.clipToOutline = true
+            } catch (_: Throwable) {}
+        }
+
+        val lp = FrameLayout.LayoutParams(bw, bh)
+        lp.leftMargin = left
+        lp.topMargin = top
+        if (renderer.parent == null) {
+            root.addView(renderer, lp)
+        } else {
+            renderer.layoutParams = lp
+            // 相同数值不重复 requestLayout：上面 same 已处理；数值变了才到这里
+            renderer.requestLayout()
+        }
+        lastPrevX = x; lastPrevY = y; lastPrevW = w; lastPrevH = h; lastPrevFit = fit
+        val now = SystemClock.uptimeMillis()
+        if (now - lastPrevLogAt >= 1000L) {
+            lastPrevLogAt = now
+            Logx.add("[预览] 显示 x=$x y=$y w=$w h=$h fit=$fit")
+        }
+    }
+
+    private fun hideCamPreview(release: Boolean) {
+        val r = previewRenderer
+        if (r != null) {
+            try {
+                if (previewAttached) {
+                    try { track?.removeSink(r) } catch (_: Throwable) {}
+                    previewAttached = false
+                }
+            } catch (_: Throwable) {}
+            try {
+                val p = r.parent as? ViewGroup
+                p?.removeView(r)
+            } catch (_: Throwable) {}
+            if (release) {
+                try { r.release() } catch (_: Throwable) {}
+                previewRenderer = null
+                lastPrevX = Float.NaN
+                lastPrevY = Float.NaN
+                lastPrevW = Float.NaN
+                lastPrevH = Float.NaN
+                lastPrevFit = ""
+                Logx.add("[预览] 释放")
+            } else {
+                Logx.add("[预览] 隐藏")
+            }
+        }
+    }
+
+    private fun startCamCapture(ctx: Context) {
+        ensureFactory(ctx)
+        val f = factory ?: throw IllegalStateException("no factory")
+        if (helper == null) {
+            helper = org.webrtc.SurfaceTextureHelper.create("cam-share", egl!!.eglBaseContext)
+        }
+        if (source == null) {
+            source = f.createVideoSource(false)
+        }
+        val front = camFacing == "front"
+        val zc = ZoomCameraCapturer(ctx.applicationContext, front)
+        zoomCapturer = zc
+        capturer = zc
+        val short = camShortSide
+        // 竖屏优先：短边 = short
+        val dm = ctx.resources.displayMetrics
+        val portrait = dm.heightPixels >= dm.widthPixels
+        if (portrait) {
+            capW = short
+            capH = (short * 16 / 9).let { it - it % 2 }
+        } else {
+            capH = short
+            capW = (short * 16 / 9).let { it - it % 2 }
+        }
+        val h = helper!!
+        val src = source!!
+        zc.initialize(h, ctx.applicationContext, src.capturerObserver)
+        zc.startCapture(capW, capH, camFps)
+        try { src.adaptOutputFormat(capW, capH, camFps) } catch (_: Throwable) {}
+        if (track == null) {
+            val tr = f.createVideoTrack("cam0", src)
+            tr.setEnabled(true)
+            try {
+                // contentHint motion
+                val m = tr.javaClass.methods.firstOrNull { it.name == "setContentHint" }
+                m?.invoke(tr, "motion")
+            } catch (_: Throwable) {}
+            try {
+                tr.addSink(frameSink)
+                frameSinkAttached = true
+            } catch (_: Throwable) {}
+            track = tr
+        }
+        capturerRunning = true
+        startOrientLoop(ctx)
+        val range = zc.zoomRange()
+        emit(JSONObject()
+            .put("t", "started")
+            .put("kind", "cam")
+            .put("w", capW)
+            .put("h", capH)
+            .put("facing", camFacing)
+            .put("zoom", JSONObject()
+                .put("min", range.first.toDouble())
+                .put("max", range.second.toDouble())
+                .put("cur", zc.currentZoom().toDouble())))
+        Logx.add("[摄像头原生] 采集就绪 ${capW}x${capH} facing=$camFacing")
+        pendingPreview?.let { jo ->
+            main.post {
+                try { applyCamPreview(null, jo) } catch (_: Throwable) {}
+            }
+        }
     }
 
     fun createOffer(newSid: String) {
@@ -424,6 +780,8 @@ object NativeShare {
     // ----- internal -----
 
     private fun startCapture(ctx: Context, data: Intent) {
+        camMode = false
+        zoomCapturer = null
         // 若已有旧采集器，先释放再创建
         try { capturer?.stopCapture() } catch (_: Throwable) {}
         try { capturer?.dispose() } catch (_: Throwable) {}
@@ -805,13 +1163,19 @@ object NativeShare {
     }
 
     private fun stopInternal(why: String) {
+        try { hideCamPreview(release = true) } catch (_: Throwable) {}
+        pendingPreview = null
         Logx.add("NativeShare stop: $why")
         captureGen++
         pendingProjData = null
         serviceReadyTimeout?.let { main.removeCallbacks(it) }
         serviceReadyTimeout = null
-        try { ControlHandler.onSessionEnd() } catch (_: Throwable) {}
+        if (!camMode) {
+            try { ControlHandler.onSessionEnd() } catch (_: Throwable) {}
+        }
         pairCode = ""
+        camMode = false
+        zoomCapturer = null
         try { MarkOverlay.hide() } catch (_: Throwable) {}
         orientStop.set(true)
         orientThread?.interrupt()

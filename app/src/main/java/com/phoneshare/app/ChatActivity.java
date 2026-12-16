@@ -172,6 +172,11 @@ public class ChatActivity extends Activity {
 
     private FrameLayout root;
     private WebView webView;
+
+    /** 供原生 cam 预览叠层使用 */
+    public FrameLayout overlayRoot() { return root; }
+    public WebView chatWebView() { return webView; }
+    public boolean isSplashVisible() { return splashShown && !splashRemoved; }
     private ImageView splashView;
     private boolean splashShown = false;
     private boolean splashRemoved = false;
@@ -187,11 +192,38 @@ public class ChatActivity extends Activity {
     private int animFrameCount = 0;
     private long animStartAt = 0L;
     private final java.util.HashSet<Integer> animImeValues = new java.util.HashSet<Integer>();
+    private final java.util.ArrayList<long[]> kbSamples = new java.util.ArrayList<long[]>(); // [t, pad]
+    private int kbLagMs = 110;
+    private boolean animCapLogged = false;
+    private long animEndAt = 0L;
+    private boolean kbLagTailing = false;
     private final Runnable kbAnimWatchdog = new Runnable() {
         @Override public void run() {
             try {
-                if (kbAnimating) {
-                    endKbFollow("保险");
+                if (kbAnimating || kbLagTailing) {
+                    finishKbFollow("保险");
+                }
+            } catch (Throwable ignored) {}
+        }
+    };
+    private final Runnable kbLagTail = new Runnable() {
+        @Override public void run() {
+            try {
+                if (!kbLagTailing || root == null) return;
+                long now = android.os.SystemClock.uptimeMillis();
+                int follow = sampleLatest();
+                int lagged = sampleAt(now - kbLagMs);
+                int pad = Math.max(follow, lagged);
+                if (pad != kbPad) {
+                    kbPad = pad;
+                    updateWebViewTopMargin();
+                }
+                if (animEndAt > 0L && now - animEndAt >= kbLagMs) {
+                    finishKbFollow("延迟收尾");
+                } else {
+                    try { root.postOnAnimation(this); } catch (Throwable e) {
+                        try { root.postDelayed(this, 16); } catch (Throwable ignored) {}
+                    }
                 }
             } catch (Throwable ignored) {}
         }
@@ -324,6 +356,14 @@ public class ChatActivity extends Activity {
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
+        try {
+            edgeOn = prefs.getBoolean("edge_last", false);
+            lightIcons = prefs.getBoolean("light_last", false);
+            Logx.INSTANCE.add("[沉浸] 启动恢复 edge=" + edgeOn + " light=" + lightIcons);
+            if (edgeOn) {
+                try { applyEdge(); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
         maybeShowSplash();
         try {
             if (savedInstanceState == null) {
@@ -391,10 +431,18 @@ public class ChatActivity extends Activity {
                                 Logx.INSTANCE.add("[键盘动画] prepare t=" + android.os.SystemClock.uptimeMillis()
                                         + " ime类型=" + (ime ? "是" : "否"));
                                 if (ime && KB_FOLLOW && imeWorks && !followBroken) {
+                                    // 新动画打断延迟收尾
+                                    kbLagTailing = false;
+                                    try { root.removeCallbacks(kbLagTail); } catch (Throwable ignored) {}
                                     kbAnimating = true;
                                     animFrameCount = 0;
                                     animImeValues.clear();
+                                    animCapLogged = false;
+                                    animEndAt = 0L;
                                     animStartAt = android.os.SystemClock.uptimeMillis();
+                                    kbLagMs = readKbLagMs();
+                                    kbSamples.clear();
+                                    kbSamples.add(new long[] { animStartAt, kbPad });
                                     try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
                                     try { root.removeCallbacks(kbAnimWatchdog); } catch (Throwable ignored) {}
                                     if (kbHoldLogActive) {
@@ -425,9 +473,17 @@ public class ChatActivity extends Activity {
                                     } catch (Throwable ignored) {
                                         animTarget = 0;
                                     }
+                                    String imePkg = "?";
+                                    try {
+                                        String s = android.provider.Settings.Secure.getString(
+                                                getContentResolver(),
+                                                android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
+                                        if (s != null && s.length() > 0) imePkg = s;
+                                    } catch (Throwable ignored) {}
                                     try {
                                         Logx.INSTANCE.add("[键盘跟随] 开始 t=" + android.os.SystemClock.uptimeMillis()
-                                                + " 起=" + kbPad + " 目标=" + animTarget);
+                                                + " 起=" + kbPad + " 目标=" + animTarget
+                                                + " 延迟=" + kbLagMs + " 输入法=" + imePkg);
                                     } catch (Throwable ignored) {}
                                 }
                             } catch (Throwable ignored) {}
@@ -444,32 +500,45 @@ public class ChatActivity extends Activity {
                                         imeNow = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
                                     } catch (Throwable ignored) {}
                                     int gapBottom = 0;
+                                    int screenH = screenHeightSafe();
                                     try {
                                         int[] loc = new int[2];
                                         root.getLocationOnScreen(loc);
                                         int rootBottom = loc[1] + root.getHeight();
-                                        int screenH = getResources().getDisplayMetrics().heightPixels;
-                                        try {
-                                            android.view.Display disp = getWindowManager().getDefaultDisplay();
-                                            android.graphics.Point pt = new android.graphics.Point();
-                                            disp.getRealSize(pt);
-                                            if (pt.y > 0) screenH = pt.y;
-                                        } catch (Throwable ignored) {}
                                         gapBottom = Math.max(0, screenH - rootBottom);
                                     } catch (Throwable ignored) {}
                                     int follow = Math.max(0, imeNow - gapBottom);
-                                    if (shouldSuppressKb(follow, screenHeightSafe())) {
+                                    int beforeCap = follow;
+                                    if (animTarget > 0) {
+                                        int cap = Math.max(0, animTarget - gapBottom);
+                                        if (follow > cap) {
+                                            follow = cap;
+                                            if (!animCapLogged) {
+                                                animCapLogged = true;
+                                                try {
+                                                    Logx.INSTANCE.add("[键盘跟随] 上限 原值=" + beforeCap
+                                                            + " 上限=" + cap);
+                                                } catch (Throwable ignored) {}
+                                            }
+                                        }
+                                    }
+                                    if (shouldSuppressKb(follow, screenH)) {
                                         follow = Math.min(follow, settledKb);
                                     }
+                                    long now = android.os.SystemClock.uptimeMillis();
+                                    kbSamples.add(new long[] { now, follow });
                                     animFrameCount++;
                                     try { animImeValues.add(imeNow); } catch (Throwable ignored) {}
-                                    if (follow != kbPad) {
-                                        kbPad = follow;
+                                    int lagged = sampleAt(now - kbLagMs);
+                                    int pad = Math.max(follow, lagged);
+                                    if (pad != kbPad) {
+                                        kbPad = pad;
                                         updateWebViewTopMargin();
                                     }
                                     if (animFrameCount <= 3) {
                                         try {
-                                            Logx.INSTANCE.add("[键盘跟随] 帧 imeNow=" + imeNow + " pad=" + kbPad);
+                                            Logx.INSTANCE.add("[键盘跟随] 帧 imeNow=" + imeNow
+                                                    + " pad=" + kbPad + " follow=" + follow);
                                         } catch (Throwable ignored) {}
                                     }
                                 }
@@ -486,7 +555,21 @@ public class ChatActivity extends Activity {
                                 Logx.INSTANCE.add("[键盘动画] end t=" + android.os.SystemClock.uptimeMillis()
                                         + " ime类型=" + (ime ? "是" : "否"));
                                 if (ime && kbAnimating) {
-                                    endKbFollow("正常");
+                                    long now = android.os.SystemClock.uptimeMillis();
+                                    int finalFollow = sampleLatest();
+                                    kbSamples.add(new long[] { now, finalFollow });
+                                    animEndAt = now;
+                                    if (kbLagMs <= 0) {
+                                        finishKbFollow("正常");
+                                    } else {
+                                        kbLagTailing = true;
+                                        // 保持 kbAnimating=true，让 applyKeyboardInset 仍跳过
+                                        try {
+                                            root.postOnAnimation(kbLagTail);
+                                        } catch (Throwable e) {
+                                            try { root.postDelayed(kbLagTail, 16); } catch (Throwable ignored) {}
+                                        }
+                                    }
                                 }
                             } catch (Throwable ignored) {}
                         }
@@ -1302,6 +1385,20 @@ public class ChatActivity extends Activity {
         cbBg.setChecked(prefs.getBoolean("bg_on", true));
         box.addView(cbBg);
 
+        TextView tKbLag = new TextView(this);
+        tKbLag.setText("\n键盘跟随延迟（毫秒）（临时调试项）");
+        box.addView(tKbLag);
+        final EditText eKbLag = new EditText(this);
+        eKbLag.setSingleLine(true);
+        eKbLag.setInputType(InputType.TYPE_CLASS_NUMBER);
+        eKbLag.setHint("0~400，默认 110");
+        try {
+            eKbLag.setText(String.valueOf(prefs.getInt("kb_follow_lag_ms", 110)));
+        } catch (Throwable ignored) {
+            eKbLag.setText("110");
+        }
+        box.addView(eKbLag);
+
         TextView permTitle = new TextView(this);
         permTitle.setText("共享与控制权限");
         permTitle.setTextSize(14f);
@@ -1401,6 +1498,15 @@ public class ChatActivity extends Activity {
                         prefs.edit().putString("chat_url", chatUrl).putString("video_url", videoUrl)
                                 .putBoolean("show_poster", cbPoster.isChecked())
                                 .putBoolean("bg_on", cbBg.isChecked()).apply();
+                try {
+                    int lag = 110;
+                    try { lag = Integer.parseInt(eKbLag.getText().toString().trim()); } catch (Throwable ignored) {}
+                    if (lag < 0) lag = 0;
+                    if (lag > 400) lag = 400;
+                    prefs.edit().putInt("kb_follow_lag_ms", lag).apply();
+                    Logx.INSTANCE.add("[设置] 键盘跟随延迟=" + lag);
+                } catch (Throwable ignored) {}
+
                         boolean addrChanged = !chatUrl.equals(oldChat) || !videoUrl.equals(oldVideo);
                         boolean bgChanged = cbBg.isChecked() != oldBg;
                         if (bgChanged) applyBg();
@@ -1525,12 +1631,31 @@ public class ChatActivity extends Activity {
         @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             super.onPageStarted(view, url, favicon);
-            // 主框架开始加载新页面：重置沉浸，避免聊天页的 edge 带到视频页
-            // 启动图还在时不要关掉沉浸，否则启动图会跳一下
-            if (edgeOn && !(splashShown && !splashRemoved)) {
-                edgeOn = false;
-                lightIcons = false;
-                try { applyEdge(); } catch (Throwable ignored) {}
+            // 启动图还在时保持；聊天 host 恢复上次沉浸；其它页重置
+            if (splashShown && !splashRemoved) {
+                // keep
+            } else {
+                try {
+                    String host = hostOf(url != null ? url : "");
+                    String chatH = hostOf(chatUrl != null ? chatUrl : "");
+                    Logx.INSTANCE.add("[沉浸] 页面开始 host=" + host
+                            + " edge=" + edgeOn + " light=" + lightIcons);
+                    if (chatH.length() > 0 && host.equals(chatH)) {
+                        boolean wantEdge = prefs.getBoolean("edge_last", false);
+                        boolean wantLight = prefs.getBoolean("light_last", false);
+                        if (edgeOn != wantEdge || lightIcons != wantLight) {
+                            edgeOn = wantEdge;
+                            lightIcons = wantLight;
+                            try { applyEdge(); } catch (Throwable ignored) {}
+                        }
+                    } else {
+                        if (edgeOn || lightIcons) {
+                            edgeOn = false;
+                            lightIcons = false;
+                            try { applyEdge(); } catch (Throwable ignored) {}
+                        }
+                    }
+                } catch (Throwable ignored) {}
             }
             if (shareBridge != null) shareBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
@@ -1766,6 +1891,17 @@ public class ChatActivity extends Activity {
         }
     }
 
+    private String hostOf(String url) {
+        try {
+            if (url == null || url.length() == 0) return "";
+            android.net.Uri u = android.net.Uri.parse(url);
+            String h = u.getHost();
+            return h != null ? h.toLowerCase() : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     private void applyEdge() {
         try {
             if (Build.VERSION.SDK_INT >= 21) {
@@ -1863,15 +1999,55 @@ public class ChatActivity extends Activity {
         }
     }
 
-    private void endKbFollow(String why) {
+    private int readKbLagMs() {
         try {
-            if (!kbAnimating) return;
+            int v = prefs != null ? prefs.getInt("kb_follow_lag_ms", 110) : 110;
+            if (v < 0) v = 0;
+            if (v > 400) v = 400;
+            return v;
+        } catch (Throwable ignored) {
+            return 110;
+        }
+    }
+
+    private int sampleLatest() {
+        try {
+            if (kbSamples.isEmpty()) return kbPad;
+            long[] last = kbSamples.get(kbSamples.size() - 1);
+            return (int) last[1];
+        } catch (Throwable ignored) {
+            return kbPad;
+        }
+    }
+
+    /** 时间 ≤ t 的最后一个样本的 pad；没有则用起点 */
+    private int sampleAt(long t) {
+        try {
+            if (kbSamples.isEmpty()) return kbPad;
+            int val = (int) kbSamples.get(0)[1];
+            for (int i = 0; i < kbSamples.size(); i++) {
+                long[] s = kbSamples.get(i);
+                if (s[0] <= t) val = (int) s[1];
+                else break;
+            }
+            return val;
+        } catch (Throwable ignored) {
+            return kbPad;
+        }
+    }
+
+    private void finishKbFollow(String why) {
+        try {
+            boolean wasAnim = kbAnimating || kbLagTailing;
+            if (!wasAnim) return;
             kbAnimating = false;
+            kbLagTailing = false;
             try { if (root != null) root.removeCallbacks(kbAnimWatchdog); } catch (Throwable ignored) {}
+            try { if (root != null) root.removeCallbacks(kbLagTail); } catch (Throwable ignored) {}
             long now = android.os.SystemClock.uptimeMillis();
             long dur = animStartAt > 0L ? (now - animStartAt) : 0L;
+            long lagTail = (animEndAt > 0L) ? (now - animEndAt) : 0L;
             int distinct = animImeValues.size();
-            // 最后一帧日志
             try {
                 Logx.INSTANCE.add("[键盘跟随] 帧 结束帧 pad=" + kbPad);
             } catch (Throwable ignored) {}
@@ -1880,13 +2056,17 @@ public class ChatActivity extends Activity {
                         + " 帧数=" + animFrameCount
                         + " 用时=" + dur + "毫秒"
                         + " 不同取值=" + distinct
-                        + " 原因=" + why);
+                        + " 原因=" + why
+                        + " 延迟收尾=" + lagTail + "ms");
             } catch (Throwable ignored) {}
-            if (distinct <= 1 && dur > 100L) {
-                followBroken = true;
-                try {
-                    Logx.INSTANCE.add("[键盘跟随] 不可用 原因=imeNow不随进度变化");
-                } catch (Throwable ignored) {}
+            if (distinct <= 1 && dur > 100L && !"延迟收尾".equals(why)) {
+                // 仅在真正动画阶段判定；延迟收尾阶段不改 followBroken
+                if (animFrameCount > 0) {
+                    followBroken = true;
+                    try {
+                        Logx.INSTANCE.add("[键盘跟随] 不可用 原因=imeNow不随进度变化");
+                    } catch (Throwable ignored) {}
+                }
             }
             try {
                 if (root != null) {
@@ -1930,9 +2110,11 @@ public class ChatActivity extends Activity {
                     } catch (Throwable ignored) {}
                     kbHoldLogActive = false;
                 }
-                if (kbAnimating) {
+                if (kbAnimating || kbLagTailing) {
                     kbAnimating = false;
+                    kbLagTailing = false;
                     try { root.removeCallbacks(kbAnimWatchdog); } catch (Throwable ignored) {}
+                    try { root.removeCallbacks(kbLagTail); } catch (Throwable ignored) {}
                 }
                 settledKb = 0;
                 heldKb = 0;
@@ -2056,9 +2238,8 @@ public class ChatActivity extends Activity {
 
             int pad = Math.max(0, useKb);
 
-            // 跟随动画中：不改 kbPad、不悬停、不 postDelayed
-            if (kbAnimating && KB_FOLLOW && imeWorks && !followBroken) {
-                // 状态字段已在上面更新；跳过边距与悬停
+            // 跟随动画 / 延迟收尾中：不改 kbPad、不悬停、不 postDelayed
+            if ((kbAnimating || kbLagTailing) && KB_FOLLOW && imeWorks && !followBroken) {
                 return;
             }
 
@@ -2529,6 +2710,14 @@ public class ChatActivity extends Activity {
                     try {
                         edgeOn = on;
                         applyEdge();
+                        try {
+                            String u = webView != null ? webView.getUrl() : null;
+                            String h = hostOf(u != null ? u : "");
+                            String chatH = hostOf(chatUrl != null ? chatUrl : "");
+                            if (chatH.length() > 0 && h.equals(chatH)) {
+                                prefs.edit().putBoolean("edge_last", on).apply();
+                            }
+                        } catch (Throwable ignored) {}
                     } catch (Throwable ignored) {}
                 }
             });
@@ -2542,6 +2731,14 @@ public class ChatActivity extends Activity {
                     try {
                         lightIcons = lightBackground;
                         applyEdge();
+                        try {
+                            String u = webView != null ? webView.getUrl() : null;
+                            String h = hostOf(u != null ? u : "");
+                            String chatH = hostOf(chatUrl != null ? chatUrl : "");
+                            if (chatH.length() > 0 && h.equals(chatH)) {
+                                prefs.edit().putBoolean("light_last", lightBackground).apply();
+                            }
+                        } catch (Throwable ignored) {}
                     } catch (Throwable ignored) {}
                 }
             });

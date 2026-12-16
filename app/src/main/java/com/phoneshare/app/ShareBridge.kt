@@ -117,6 +117,7 @@ class ShareBridge(
     fun start(json: String): String {
         if (!originOk()) return badOrigin()
         val act = actRef.get() ?: return "err:noactivity"
+        if (NativeShare.isCapturing()) return "err:busy"
         return try {
             val jo = JSONObject(json)
             NativeShare.prepareIce(jo)
@@ -144,6 +145,95 @@ class ShareBridge(
             "ok"
         } catch (e: Throwable) {
             "err:" + (e.message ?: "start")
+        }
+    }
+
+
+    @JavascriptInterface
+    fun camInfo(): String {
+        if (!originOk()) return badOrigin()
+        val act = actRef.get() ?: return """{"ok":false,"why":"err:noactivity"}"""
+        if (NativeShare.isCapturing()) return """{"ok":false,"why":"busy"}"""
+        val perm = try {
+            android.content.pm.PackageManager.PERMISSION_GRANTED ==
+                act.checkSelfPermission(android.Manifest.permission.CAMERA)
+        } catch (_: Throwable) { false }
+        if (!perm) return """{"ok":false,"why":"noperm"}"""
+        return try {
+            ZoomCameraCapturer.probe(act.applicationContext).toString()
+        } catch (e: Throwable) {
+            """{"ok":false,"why":"err:${e.javaClass.simpleName}"}"""
+        }
+    }
+
+    @JavascriptInterface
+    fun startCam(json: String): String {
+        if (!originOk()) return badOrigin()
+        val act = actRef.get() ?: return "err:noactivity"
+        if (NativeShare.isCapturing()) return "err:busy"
+        val perm = try {
+            android.content.pm.PackageManager.PERMISSION_GRANTED ==
+                act.checkSelfPermission(android.Manifest.permission.CAMERA)
+        } catch (_: Throwable) { false }
+        if (!perm) return "err:noperm"
+        return try {
+            val jo = JSONObject(json)
+            NativeShare.prepareIce(jo)
+            val facing = jo.optString("facing", "back")
+            val shortSide = jo.optInt("shortSide", 720)
+            val fps = jo.optInt("fps", 30)
+            main.post {
+                try {
+                    NativeShare.startCam(act.applicationContext, facing, shortSide, fps)
+                } catch (e: Throwable) {
+                    Logx.add("[摄像头原生] startCam 失败 ${e.message}")
+                }
+            }
+            "ok"
+        } catch (e: Throwable) {
+            "err:" + (e.message ?: "startCam")
+        }
+    }
+
+    @JavascriptInterface
+    fun setZoom(ratio: String): String {
+        if (!originOk()) return badOrigin()
+        return try {
+            val r = ratio.toFloatOrNull() ?: return "err:bad"
+            main.post { NativeShare.setZoom(r) }
+            "ok"
+        } catch (e: Throwable) {
+            "err:" + (e.message ?: "zoom")
+        }
+    }
+
+    @JavascriptInterface
+    fun switchCam(facing: String): String {
+        if (!originOk()) return badOrigin()
+        return try {
+            main.post { NativeShare.switchCam(facing) }
+            "ok"
+        } catch (e: Throwable) {
+            "err:" + (e.message ?: "switch")
+        }
+    }
+
+    @JavascriptInterface
+    fun camPreview(json: String): String {
+        if (!originOk()) return badOrigin()
+        val act = actRef.get() ?: return "err:noactivity"
+        return try {
+            val jo = JSONObject(json)
+            main.post {
+                try {
+                    NativeShare.camPreview(act, jo)
+                } catch (e: Throwable) {
+                    Logx.add("[预览] 失败 ${e.message}")
+                }
+            }
+            "ok"
+        } catch (e: Throwable) {
+            "err:" + (e.message ?: "preview")
         }
     }
 
