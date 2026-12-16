@@ -762,8 +762,7 @@ class MainActivity : Activity() {
                 val sc = logDlgScroll
                 if (tv != null && sc != null) {
                     val stick = isNearBottom()
-                    tv.append(line + "
-")
+                    tv.append(line + "\n")
                     if (stick) scrollToEnd()
                 }
                 updateStatus()
