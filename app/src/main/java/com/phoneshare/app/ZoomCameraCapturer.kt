@@ -27,7 +27,7 @@ import kotlin.math.roundToInt
 
 /**
  * Camera2 采集器：支持数字/逻辑倍率（API30+ CONTROL_ZOOM_RATIO）。
- * 供 NativeShare cam 子连接使用。
+ * openAndStart 在 camera 线程执行；StateCallback/session 回调在独立 callback 线程，避免死锁。
  */
 class ZoomCameraCapturer(
     private val appCtx: Context,
@@ -35,13 +35,15 @@ class ZoomCameraCapturer(
 ) : VideoCapturer {
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
+    private var callbackThread: HandlerThread? = null
+    private var callbackHandler: Handler? = null
     private var surfaceHelper: SurfaceTextureHelper? = null
     private var observer: CapturerObserver? = null
-    private var camera: CameraDevice? = null
-    private var session: CameraCaptureSession? = null
-    private var previewBuilder: CaptureRequest.Builder? = null
-    private var cameraId: String? = null
-    private var chars: CameraCharacteristics? = null
+    @Volatile private var camera: CameraDevice? = null
+    @Volatile private var session: CameraCaptureSession? = null
+    @Volatile private var previewBuilder: CaptureRequest.Builder? = null
+    @Volatile private var cameraId: String? = null
+    @Volatile private var chars: CameraCharacteristics? = null
     private var width = 720
     private var height = 1280
     private var fps = 30
@@ -49,8 +51,8 @@ class ZoomCameraCapturer(
     private var minZoom = 1f
     private var maxZoom = 1f
     private var curZoom = 1f
-    private var sensorRect: Rect? = null
-    private var disposed = false
+    @Volatile private var sensorRect: Rect? = null
+    @Volatile private var disposed = false
 
     fun zoomRange(): Pair<Float, Float> = Pair(minZoom, maxZoom)
     fun currentZoom(): Float = curZoom
@@ -119,7 +121,9 @@ class ZoomCameraCapturer(
                 latch.countDown()
             }
         }
-        latch.await(8, TimeUnit.SECONDS)
+        if (!latch.await(8, TimeUnit.SECONDS)) {
+            throw IllegalStateException("超时")
+        }
         err?.let { throw it }
     }
 
@@ -150,11 +154,12 @@ class ZoomCameraCapturer(
     override fun dispose() {
         disposed = true
         try { stopCapture() } catch (_: Throwable) {}
-        try {
-            cameraThread?.quitSafely()
-        } catch (_: Throwable) {}
+        try { cameraThread?.quitSafely() } catch (_: Throwable) {}
+        try { callbackThread?.quitSafely() } catch (_: Throwable) {}
         cameraThread = null
         cameraHandler = null
+        callbackThread = null
+        callbackHandler = null
     }
 
     override fun isScreencast(): Boolean = false
@@ -166,6 +171,12 @@ class ZoomCameraCapturer(
             cameraThread = t
             cameraHandler = Handler(t.looper)
         }
+        if (callbackThread == null) {
+            val t = HandlerThread("zoom-cam-cb")
+            t.start()
+            callbackThread = t
+            callbackHandler = Handler(t.looper)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -173,6 +184,7 @@ class ZoomCameraCapturer(
         if (disposed) return
         val helper = surfaceHelper ?: throw IllegalStateException("no helper")
         val obs = observer ?: throw IllegalStateException("no observer")
+        val cbH = callbackHandler ?: throw IllegalStateException("no callback handler")
         val cm = appCtx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val id = pickCameraId(cm) ?: throw IllegalStateException("nocam")
         cameraId = id
@@ -192,6 +204,7 @@ class ZoomCameraCapturer(
         val surface = Surface(helper.surfaceTexture)
         val latch = CountDownLatch(1)
         var openErr: Throwable? = null
+        // 回调必须投到独立 callback 线程，不能与当前执行 openAndStart 的 camera 线程相同
         cm.openCamera(id, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
                 camera = device
@@ -209,7 +222,7 @@ class ZoomCameraCapturer(
                         override fun onConfigured(sess: CameraCaptureSession) {
                             session = sess
                             try {
-                                sess.setRepeatingRequest(builder.build(), null, cameraHandler)
+                                sess.setRepeatingRequest(builder.build(), null, cbH)
                                 running.set(true)
                             } catch (e: Throwable) {
                                 openErr = e
@@ -220,7 +233,7 @@ class ZoomCameraCapturer(
                             openErr = IllegalStateException("session")
                             latch.countDown()
                         }
-                    }, cameraHandler)
+                    }, cbH)
                 } catch (e: Throwable) {
                     openErr = e
                     latch.countDown()
@@ -237,9 +250,16 @@ class ZoomCameraCapturer(
                 openErr = IllegalStateException("cam err $error")
                 latch.countDown()
             }
-        }, cameraHandler)
-        latch.await(5, TimeUnit.SECONDS)
-        openErr?.let { throw it }
+        }, cbH)
+        val ok = latch.await(5, TimeUnit.SECONDS)
+        if (!ok) {
+            try { internalStop() } catch (_: Throwable) {}
+            throw IllegalStateException("超时")
+        }
+        openErr?.let {
+            try { internalStop() } catch (_: Throwable) {}
+            throw it
+        }
         if (!running.get()) throw IllegalStateException("not running")
         Logx.add("[摄像头原生] 开始 facing=${if (facingFront) "front" else "back"} 分辨率=${w}x${h} fps=$fr")
         Logx.add("[摄像头原生] 倍率范围 min=$minZoom max=$maxZoom")
@@ -285,8 +305,7 @@ class ZoomCameraCapturer(
                 maxZoom = max(1f, maxD)
             }
         } catch (_: Throwable) {}
-        if (maxZoom < minZoom) maxZoom = minZoom
-        curZoom = max(minZoom, min(maxZoom, curZoom.coerceAtLeast(1f)))
+        if (curZoom < minZoom || curZoom > maxZoom) curZoom = minZoom.coerceAtLeast(1f)
     }
 
     private fun applyZoomLocked() {
@@ -294,7 +313,7 @@ class ZoomCameraCapturer(
         val s = session ?: return
         applyZoomToBuilder(b)
         try {
-            s.setRepeatingRequest(b.build(), null, cameraHandler)
+            s.setRepeatingRequest(b.build(), null, callbackHandler)
         } catch (_: Throwable) {}
     }
 

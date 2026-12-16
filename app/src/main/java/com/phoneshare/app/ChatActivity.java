@@ -53,6 +53,9 @@ import android.graphics.Color;
 import android.view.WindowManager;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowCompat;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
@@ -2728,6 +2731,37 @@ public class ChatActivity extends Activity {
                             if (chatH.length() > 0 && h.equals(chatH)) {
                                 prefs.edit().putBoolean("light_last", lightBackground).apply();
                             }
+                        } catch (Throwable ignored) {}
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
+
+
+        @JavascriptInterface
+        public void kbHide() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        String u = webView != null ? webView.getUrl() : null;
+                        String h = hostOf(u != null ? u : "");
+                        String chatH = hostOf(chatUrl != null ? chatUrl : "");
+                        if (chatH.length() == 0 || !h.equals(chatH)) {
+                            return;
+                        }
+                        if (!(lastIme > 0 || kbPad > 0)) {
+                            return;
+                        }
+                        try {
+                            WindowInsetsControllerCompat ic =
+                                    WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                            if (ic != null) {
+                                ic.hide(WindowInsetsCompat.Type.ime());
+                            }
+                        } catch (Throwable ignored) {}
+                        try {
+                            Logx.INSTANCE.add("[键盘] 页面请求收起 t=" + android.os.SystemClock.uptimeMillis());
                         } catch (Throwable ignored) {}
                     } catch (Throwable ignored) {}
                 }

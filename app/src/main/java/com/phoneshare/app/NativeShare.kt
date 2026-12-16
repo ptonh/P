@@ -58,6 +58,8 @@ object NativeShare {
     @Volatile private var capturer: VideoCapturer? = null
     @Volatile private var zoomCapturer: ZoomCameraCapturer? = null
     @Volatile private var camMode = false
+    /** 摄像头启动代际：stop 时递增，后台启动完成时核对 */
+    @Volatile private var camStartGen = 0
     @Volatile private var camFacing = "back"
     @Volatile private var camShortSide = 720
     @Volatile private var camFps = 30
@@ -324,6 +326,7 @@ object NativeShare {
             return
         }
         camMode = true
+        camStartGen++
         camFacing = if (facing == "front") "front" else "back"
         camShortSide = if (shortSide in 360..1080) shortSide else 720
         camFps = if (fps in 15..60) fps else 30
@@ -369,22 +372,36 @@ object NativeShare {
 
     private fun tryStartCamCapture(ctx: Context, attempt: Int) {
         if (!camMode) return
-        try {
-            startCamCapture(ctx)
-            // 若有挂起的预览参数，恢复
-            pendingPreview?.let {
-                try { applyCamPreview(null, it) } catch (_: Throwable) {}
+        val gen = camStartGen
+        // 采集启动含阻塞等待，放到后台线程，避免卡主线程 ANR
+        Thread({
+            if (!camMode || gen != camStartGen) return@Thread
+            try {
+                val ok = startCamCapture(ctx, gen)
+                if (!ok) return@Thread
+                main.post {
+                    if (!camMode || gen != camStartGen) return@post
+                    pendingPreview?.let {
+                        try { applyCamPreview(null, it) } catch (_: Throwable) {}
+                    }
+                }
+            } catch (e: Throwable) {
+                if (!camMode || gen != camStartGen) return@Thread
+                if (attempt < 6 && isCamInUseError(e)) {
+                    Logx.add("[摄像头原生] 打开重试第 ${attempt + 1} 次（被占用）")
+                    try { Thread.sleep(150) } catch (_: InterruptedException) { return@Thread }
+                    if (!camMode || gen != camStartGen) return@Thread
+                    tryStartCamCapture(ctx, attempt + 1)
+                } else {
+                    Logx.add("[摄像头原生] 采集失败 ${e.message}")
+                    main.post {
+                        if (!camMode || gen != camStartGen) return@post
+                        emit(JSONObject().put("t", "stopped").put("why", "cam:${e.message ?: "err"}"))
+                        stopInternal("cam:fail")
+                    }
+                }
             }
-        } catch (e: Throwable) {
-            if (attempt < 6 && isCamInUseError(e)) {
-                Logx.add("[摄像头原生] 打开重试第 ${attempt + 1} 次（被占用）")
-                main.postDelayed({ tryStartCamCapture(ctx, attempt + 1) }, 150)
-            } else {
-                Logx.add("[摄像头原生] 采集失败 ${e.message}")
-                emit(JSONObject().put("t", "stopped").put("why", "cam:${e.message ?: "err"}"))
-                stopInternal("cam:fail")
-            }
-        }
+        }, "cam-start").apply { isDaemon = true; start() }
     }
 
     fun setZoom(ratio: Float): String {
@@ -578,7 +595,7 @@ object NativeShare {
         }
     }
 
-    private fun startCamCapture(ctx: Context) {
+    private fun startCamCapture(ctx: Context, gen: Int): Boolean {
         ensureFactory(ctx)
         val f = factory ?: throw IllegalStateException("no factory")
         if (helper == null) {
@@ -604,8 +621,17 @@ object NativeShare {
         }
         val h = helper!!
         val src = source!!
-        zc.initialize(h, ctx.applicationContext, src.capturerObserver)
-        zc.startCapture(capW, capH, camFps)
+        try {
+            zc.initialize(h, ctx.applicationContext, src.capturerObserver)
+            zc.startCapture(capW, capH, camFps)
+        } catch (e: Throwable) {
+            // 失败必须 dispose，否则 zoom-cam / zoom-cam-cb 线程泄漏
+            try { zc.stopCapture() } catch (_: Throwable) {}
+            try { zc.dispose() } catch (_: Throwable) {}
+            if (capturer === zc) capturer = null
+            if (zoomCapturer === zc) zoomCapturer = null
+            throw e
+        }
         try { src.adaptOutputFormat(capW, capH, camFps) } catch (_: Throwable) {}
         if (track == null) {
             val tr = f.createVideoTrack("cam0", src)
@@ -621,8 +647,13 @@ object NativeShare {
             } catch (_: Throwable) {}
             track = tr
         }
+        // emit started 前核对：已被停止则不发 started，并清掉本路媒体
+        if (!camMode || gen != camStartGen) {
+            releaseCamMediaOnly()
+            return false
+        }
         capturerRunning = true
-        startOrientLoop(ctx)
+        // 摄像头模式不跑屏幕旋转检测循环
         val range = zc.zoomRange()
         emit(JSONObject()
             .put("t", "started")
@@ -635,11 +666,29 @@ object NativeShare {
                 .put("max", range.second.toDouble())
                 .put("cur", zc.currentZoom().toDouble())))
         Logx.add("[摄像头原生] 采集就绪 ${capW}x${capH} facing=$camFacing")
-        pendingPreview?.let { jo ->
-            main.post {
-                try { applyCamPreview(null, jo) } catch (_: Throwable) {}
+        return true
+    }
+
+    /** 仅释放摄像头采集相关媒体（不改 camMode / 不关服务），用于启动中被取消 */
+    private fun releaseCamMediaOnly() {
+        capturerRunning = false
+        try { hideCamPreview(release = true) } catch (_: Throwable) {}
+        try { capturer?.stopCapture() } catch (_: Throwable) {}
+        try { capturer?.dispose() } catch (_: Throwable) {}
+        capturer = null
+        zoomCapturer = null
+        try {
+            if (frameSinkAttached) {
+                try { track?.removeSink(frameSink) } catch (_: Throwable) {}
+                frameSinkAttached = false
             }
-        }
+        } catch (_: Throwable) {}
+        try { track?.dispose() } catch (_: Throwable) {}
+        track = null
+        try { source?.dispose() } catch (_: Throwable) {}
+        source = null
+        try { helper?.dispose() } catch (_: Throwable) {}
+        helper = null
     }
 
     fun createOffer(newSid: String) {
@@ -859,6 +908,7 @@ object NativeShare {
     }
 
     private fun startOrientLoop(ctx: Context) {
+        if (camMode) return
         orientStop.set(true)
         orientThread?.interrupt()
         orientStop.set(false)
@@ -867,6 +917,7 @@ object NativeShare {
                 try {
                     Thread.sleep(1000)
                     if (!capturerRunning) continue
+                    if (camMode) continue
                     val size = captureSize(ctx)
                     if (size.first != capW || size.second != capH) {
                         capW = size.first
@@ -1023,7 +1074,7 @@ object NativeShare {
             val params = sender.parameters
             if (params.encodings.isNotEmpty()) {
                 params.encodings[0].maxBitrateBps = maxBps
-                params.encodings[0].maxFramerate = CAP_FPS
+                params.encodings[0].maxFramerate = if (camMode) camFps else CAP_FPS
             }
             try {
                 val m = params.javaClass.getMethod("setDegradationPreference", RtpParameters.DegradationPreference::class.java)
@@ -1166,6 +1217,7 @@ object NativeShare {
     private fun stopInternal(why: String) {
         try { hideCamPreview(release = true) } catch (_: Throwable) {}
         pendingPreview = null
+        camStartGen++
         Logx.add("NativeShare stop: $why")
         captureGen++
         pendingProjData = null
