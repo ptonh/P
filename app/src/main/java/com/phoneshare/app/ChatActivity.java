@@ -1891,16 +1891,6 @@ public class ChatActivity extends Activity {
         }
     }
 
-    private String hostOf(String url) {
-        try {
-            if (url == null || url.length() == 0) return "";
-            android.net.Uri u = android.net.Uri.parse(url);
-            String h = u.getHost();
-            return h != null ? h.toLowerCase() : "";
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
 
     private void applyEdge() {
         try {
