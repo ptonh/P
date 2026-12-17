@@ -119,17 +119,28 @@ class MainActivity : Activity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val sched = try { SchedLog.dump(this) } catch (_: Throwable) { "" }
         val mem = try { Logx.all() } catch (_: Throwable) { "" }
+        val saved = try { CrashLog.tail(120_000) } catch (_: Throwable) { "" }
         val disk = try { PollDiag.tail(300) } catch (_: Throwable) { "" }
         val sb = StringBuilder()
         if (sched.isNotEmpty()) {
             sb.append("==== 定时记录 ====\n").append(sched).append("\n")
         }
-        sb.append(mem)
+        if (saved.isNotEmpty()) {
+            sb.append("==== 落盘日志（含上次崩溃 / 退出前）====\n").append(saved)
+        } else {
+            sb.append(mem)
+        }
         if (disk.isNotEmpty()) {
             sb.append("\n---- 以下是落盘的轮询诊断（进程重启也不丢）----\n").append(disk)
         }
         cm.setPrimaryClip(ClipData.newPlainText("log", sb.toString()))
         Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun exportLog() {
+        if (!CrashLog.share(this)) {
+            Toast.makeText(this, "没有可导出的日志", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showLogDialog() {
@@ -141,6 +152,7 @@ class MainActivity : Activity() {
             val top = LinearLayout(this)
             top.orientation = LinearLayout.HORIZONTAL
             top.addView(button("复制") { copyLogToClipboard() })
+            top.addView(button("导出") { exportLog() })
             top.addView(button("关闭") { try { logDialog?.dismiss() } catch (_: Throwable) {} })
             box.addView(top)
             val tv = TextView(this)
@@ -233,6 +245,7 @@ class MainActivity : Activity() {
         rowLog.orientation = LinearLayout.HORIZONTAL
         rowLog.addView(button("查看日志") { showLogDialog() })
         rowLog.addView(button("复制日志") { copyLogToClipboard() })
+        rowLog.addView(button("导出日志") { exportLog() })
         root.addView(rowLog)
 
         val row2 = LinearLayout(this)

@@ -12,11 +12,16 @@ object Logx {
     @Volatile
     var listener: ((String) -> Unit)? = null
 
+    /** 落盘钩子：由 CrashLog 设置，每条日志同步写进文件（崩溃 / 被杀后还在）。 */
+    @Volatile
+    var sink: ((String) -> Unit)? = null
+
     @Synchronized
     fun add(msg: String) {
         val line = fmt.format(Date()) + " " + msg
         lines.addLast(line)
         while (lines.size > 800) lines.removeFirst()
+        try { sink?.invoke(line) } catch (_: Throwable) {}
         android.util.Log.i("PhoneShare", msg)
         listener?.invoke(line)
     }
