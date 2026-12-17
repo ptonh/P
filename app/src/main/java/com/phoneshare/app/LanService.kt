@@ -119,6 +119,16 @@ class LanService : Service() {
 
     companion object {
         private const val CHANNEL = "lan_transfer"
+
+        /** 应用一启动就建好渠道（重复调用没副作用） */
+        @JvmStatic
+        fun ensureChannel(ctx: Context) {
+            if (Build.VERSION.SDK_INT < 26) return
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.createNotificationChannel(NotificationChannel(CHANNEL, "局域网传输", NotificationManager.IMPORTANCE_LOW))
+            } catch (_: Throwable) {}
+        }
         private const val NID = 42
         const val ACTION_STOP = "com.phoneshare.app.LAN_STOP"
 

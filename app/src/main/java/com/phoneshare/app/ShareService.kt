@@ -39,6 +39,30 @@ class ShareService : Service() {
         /** 远程语音/视频专用渠道，与 share、chat_keep* 独立 */
         private const val CHANNEL_CALL = "remote_call"
         private const val NOTI_ID = 1
+
+        /** 通知渠道；应用一启动（PhoneShareApp）就建好，不用等到第一次用到。已存在的渠道系统不会改，重复调用没副作用。 */
+        const val CHANNEL_ALERT = "share_alert"
+
+        @JvmStatic
+        fun ensureChannels(ctx: Context) {
+            if (Build.VERSION.SDK_INT < 26) return
+            try {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                // 屏幕共享 / 摄像头共享进行中的常驻通知：低重要度，不响不弹
+                nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, "屏幕共享", NotificationManager.IMPORTANCE_LOW))
+                // 需要用户注意的提醒（退出登录、无障碍被关）：原来借用 share 渠道，现在独立，避免被常驻通知的低重要度压住
+                nm.createNotificationChannel(NotificationChannel(CHANNEL_ALERT, "屏幕共享提醒", NotificationManager.IMPORTANCE_HIGH))
+                // 远程语音 / 视频通话进行中
+                try { nm.deleteNotificationChannel("share_call") } catch (_: Throwable) {}
+                val ch = NotificationChannel(CHANNEL_CALL, "远程语音视频", NotificationManager.IMPORTANCE_LOW)
+                ch.setDescription("远程语音 / 视频通话进行中的提示")
+                ch.setShowBadge(false)
+                ch.enableLights(false)
+                ch.enableVibration(false)
+                ch.setSound(null, null)
+                nm.createNotificationChannel(ch)
+            } catch (_: Throwable) {}
+        }
         /** 远程通话通知 id，与屏幕共享 NOTI_ID 分开，避免互相覆盖 */
         private const val CALL_NOTI_ID = 3
         @Volatile
@@ -562,6 +586,17 @@ class ShareService : Service() {
     }
 
     private fun startFgCam(): Boolean {
+        // 通知渠道必须在 startForeground 之前就存在，否则系统会异步抛出
+        // CannotPostForegroundServiceNotificationException（Bad notification for startForeground），
+        // 应用直接崩溃，这里的 try/catch 接不到。原来只有 startFg()（屏幕共享）会建这个渠道。
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                nm.createNotificationChannel(
+                    NotificationChannel(CHANNEL_ID, "屏幕共享", NotificationManager.IMPORTANCE_LOW)
+                )
+            }
+        } catch (_: Throwable) {}
         val n = try { buildNotification(false) } catch (_: Throwable) {
             Notification.Builder(this, CHANNEL_ID).setContentTitle("摄像头共享").setSmallIcon(android.R.drawable.ic_menu_camera).build()
         }

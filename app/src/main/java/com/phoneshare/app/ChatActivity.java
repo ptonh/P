@@ -188,7 +188,7 @@ public class ChatActivity extends Activity {
     private volatile int topInset = 0;
     private int kbPad = 0;
     private static final int KB_HOLD_MS = 100;
-    private static final boolean KB_FOLLOW = true;
+    private static final boolean KB_FOLLOW = false;
     private boolean kbAnimating = false;
     private boolean followBroken = false;
     private int animTarget = 0;

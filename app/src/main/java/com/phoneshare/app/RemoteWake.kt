@@ -221,7 +221,7 @@ object RemoteWake {
         try {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= 26) {
-                val ch = NotificationChannel("share", "屏幕共享", NotificationManager.IMPORTANCE_HIGH)
+                val ch = NotificationChannel("share_alert", "屏幕共享提醒", NotificationManager.IMPORTANCE_HIGH)
                 nm.createNotificationChannel(ch)
             }
             val open = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
@@ -230,7 +230,7 @@ object RemoteWake {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             val b = if (Build.VERSION.SDK_INT >= 26) {
-                Notification.Builder(ctx, "share")
+                Notification.Builder(ctx, "share_alert")
             } else {
                 @Suppress("DEPRECATION")
                 Notification.Builder(ctx)

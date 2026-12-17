@@ -108,16 +108,10 @@ public class PollService extends Service {
         }
     }
 
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
-
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        try { SchedLog.INSTANCE.init(getApplicationContext()); } catch (Throwable ignored) {}
+    /** 「后台保持连接」渠道；应用一启动（PhoneShareApp）和服务启动时都会调用，重复调用没副作用 */
+    static void ensureKeepChannel(Context ctx) {
         try {
-            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (Build.VERSION.SDK_INT >= 26 && nm != null) {
                 try {
                     nm.deleteNotificationChannel("chat_keep");
@@ -131,6 +125,20 @@ public class PollService extends Service {
                 c.setLockscreenVisibility(Notification.VISIBILITY_SECRET);
                 nm.createNotificationChannel(c);
             }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        try { SchedLog.INSTANCE.init(getApplicationContext()); } catch (Throwable ignored) {}
+        try {
+            ensureKeepChannel(this);
             Intent it = new Intent(this, ChatActivity.class);
             it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP
                     | Intent.FLAG_ACTIVITY_CLEAR_TOP);
