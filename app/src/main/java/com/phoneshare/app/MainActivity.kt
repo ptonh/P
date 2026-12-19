@@ -119,24 +119,18 @@ class MainActivity : Activity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val sched = try { SchedLog.dump(this) } catch (_: Throwable) { "" }
         val mem = try { Logx.all() } catch (_: Throwable) { "" }
-        val saved = try { CrashLog.tail(120_000) } catch (_: Throwable) { "" }
         val disk = try { PollDiag.tail(300) } catch (_: Throwable) { "" }
         val sb = StringBuilder()
         if (sched.isNotEmpty()) {
             sb.append("==== 定时记录 ====\n").append(sched).append("\n")
         }
-        if (saved.isNotEmpty()) {
-            sb.append("==== 落盘日志（含上次崩溃 / 退出前）====\n").append(saved)
-        } else {
-            sb.append(mem)
-        }
+        sb.append(mem)
         if (disk.isNotEmpty()) {
             sb.append("\n---- 以下是落盘的轮询诊断（进程重启也不丢）----\n").append(disk)
         }
         cm.setPrimaryClip(ClipData.newPlainText("log", sb.toString()))
         Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
     }
-
     private fun exportLog() {
         if (!CrashLog.share(this)) {
             Toast.makeText(this, "没有可导出的日志", Toast.LENGTH_SHORT).show()
