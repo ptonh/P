@@ -232,8 +232,10 @@ public class ChatActivity extends Activity {
         }
     };
     private int lastIme = -1;
-    /** 上次写入日志的「是否谷歌键盘」，仅值变化时再记 */
-    private Boolean lastImeIsGboardLog = null;
+    /** 上次写入的输入法判断摘要，仅变化时再记 */
+    private String lastImeJudgeKey = null;
+    /** 主线程页面回调写入的当前页 host，桥线程只读，不调 WebView */
+    private volatile String curHost = "";
     private boolean imeWorks = false;
     private int settledKb = 0;
     /** 当前焦点输入框是否密码型（由 AppWebView.onCreateInputConnection 更新） */
@@ -1615,6 +1617,7 @@ public class ChatActivity extends Activity {
         @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             super.onPageStarted(view, url, favicon);
+            noteCurHost(url);
             // 启动图还在时保持；聊天 host 恢复上次沉浸；其它页重置
             if (splashShown && !splashRemoved) {
                 // keep
@@ -1651,6 +1654,7 @@ public class ChatActivity extends Activity {
         @Override
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
+            noteCurHost(url);
             if (splashShown && !splashRemoved) {
                 removeSplash(true);
             }
@@ -2534,6 +2538,27 @@ public class ChatActivity extends Activity {
         }
     }
 
+    /** 只在主线程页面回调里调用 */
+    private void noteCurHost(String url) {
+        try {
+            curHost = hostOf(url != null ? url : "");
+        } catch (Throwable ignored) {
+            curHost = "";
+        }
+    }
+
+    /** 结果（含原因、输入法 id）变化时写一行，不写网址和 host */
+    private void logImeJudge(String id, boolean yes, String reason) {
+        String key = (yes ? "1" : "0") + "|" + reason + "|" + id;
+        if (key.equals(lastImeJudgeKey)) return;
+        lastImeJudgeKey = key;
+        try {
+            Logx.INSTANCE.add("[输入法] id=" + id
+                    + " 谷歌键盘=" + (yes ? "是" : "否")
+                    + " 原因=" + reason);
+        } catch (Throwable ignored) {}
+    }
+
     public class HostBridge {
         @JavascriptInterface
         public void save(String name, String mime, String dataUrl) {
@@ -2794,22 +2819,28 @@ public class ChatActivity extends Activity {
         @JavascriptInterface
         public boolean imeIsGboard() {
             try {
-                String u = webView != null ? webView.getUrl() : null;
-                String h = hostOf(u != null ? u : "");
+                String h = curHost != null ? curHost : "";
                 String chatH = hostOf(chatUrl != null ? chatUrl : "");
                 if (chatH.length() == 0 || !h.equals(chatH)) {
+                    logImeJudge("", false, "页面host不符");
                     return false;
                 }
                 String id = currentImeId();
                 boolean yes = id.startsWith("com.google.android.inputmethod.latin/");
-                if (lastImeIsGboardLog == null || lastImeIsGboardLog.booleanValue() != yes) {
-                    lastImeIsGboardLog = yes;
+                logImeJudge(id, yes, yes ? "谷歌键盘" : "非谷歌输入法");
+                return yes;
+            } catch (Throwable t) {
+                String msg = t.getClass().getSimpleName() + ":" + String.valueOf(t.getMessage());
+                String key = "x|" + msg;
+                if (!key.equals(lastImeJudgeKey)) {
+                    lastImeJudgeKey = key;
                     try {
-                        Logx.INSTANCE.add("[输入法] 谷歌键盘=" + (yes ? "是" : "否"));
+                        Logx.INSTANCE.add("[输入法] 判断异常 " + msg);
+                    } catch (Throwable ignored) {}
+                    try {
+                        Logx.INSTANCE.add("[输入法] id= 谷歌键盘=否 原因=判断异常");
                     } catch (Throwable ignored) {}
                 }
-                return yes;
-            } catch (Throwable ignored) {
                 return false;
             }
         }
