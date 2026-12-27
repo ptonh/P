@@ -6,7 +6,7 @@
         android:shortcutLongLabel="@string/shortcut_settings">
         <intent
             android:action="com.phoneshare.app.SETTINGS"
-            android:targetPackage="com.phoneshare.app"
+            android:targetPackage="com.phoneshare.ncall"
             android:targetClass="com.phoneshare.app.SettingsShortcutActivity" />
     </shortcut>
 </shortcuts>

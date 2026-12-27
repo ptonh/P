@@ -188,7 +188,7 @@ public class ChatActivity extends Activity {
     private volatile int topInset = 0;
     private int kbPad = 0;
     private static final int KB_HOLD_MS = 100;
-    private static final boolean KB_FOLLOW = true;
+    private static final boolean KB_FOLLOW = false;
     private boolean kbAnimating = false;
     private boolean followBroken = false;
     private int animTarget = 0;
@@ -264,6 +264,7 @@ public class ChatActivity extends Activity {
     private AppChrome chrome;
     private SharedPreferences prefs;
     private ShareBridge shareBridge;
+    private CallBridge callBridge;   // 原生通话桥（window.AndroidCall）
     private NativeLan nativeLan;
     private NativeRelay nativeRelay;
     private AlertDialog settingsDialog;
@@ -853,6 +854,7 @@ public class ChatActivity extends Activity {
             } catch (Throwable ignored) {}
             try {
                 if (shareBridge != null) shareBridge.release();
+                if (callBridge != null) callBridge.release();
                 if (nativeLan != null) nativeLan.release();
                 if (nativeRelay != null) nativeRelay.release();
             } catch (Throwable ignored) {}
@@ -1205,6 +1207,22 @@ public class ChatActivity extends Activity {
         }, nativeLan);
         webView.addJavascriptInterface(nativeRelay, "NativeRelay");
         if (nativeRelay != null) nativeRelay.setMainUrl(chatUrl);
+
+        // 原生通话桥：页面通过 window.AndroidCall 驱动 NativeCall（信令仍在页面里）
+        callBridge = new CallBridge(this, webView, new ShareBridge.HostsProvider() {
+            @Override
+            public java.util.Set<String> allowedHosts() {
+                java.util.HashSet<String> s = new java.util.HashSet<String>();
+                if (chatHost.length() > 0) s.add(chatHost);
+                if (videoHost.length() > 0) s.add(videoHost);
+                String vh = hostOf(videoUrl);
+                if (vh.length() > 0) s.add(vh);
+                synchronized (runtimeHosts) { s.addAll(runtimeHosts); }
+                return s;
+            }
+        });
+        webView.addJavascriptInterface(callBridge, "AndroidCall");
+        if (callBridge != null) callBridge.setMainUrl(chatUrl);
 
         try {
             if (Build.VERSION.SDK_INT >= 26) {
@@ -1661,6 +1679,7 @@ public class ChatActivity extends Activity {
                 } catch (Throwable ignored) {}
             }
             if (shareBridge != null) shareBridge.setMainUrl(url);
+            if (callBridge != null) callBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
             if (nativeRelay != null) nativeRelay.setMainUrl(url);
             webView.setKeepScreenOn(false);
@@ -1675,6 +1694,7 @@ public class ChatActivity extends Activity {
             }
             try { pushSatCss(); } catch (Throwable ignored) {}
             if (shareBridge != null) shareBridge.setMainUrl(url);
+            if (callBridge != null) callBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
             if (nativeRelay != null) nativeRelay.setMainUrl(url);
             noteRuntimeHost(url);
@@ -1693,6 +1713,7 @@ public class ChatActivity extends Activity {
         public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
             super.doUpdateVisitedHistory(view, url, isReload);
             if (shareBridge != null) shareBridge.setMainUrl(url);
+            if (callBridge != null) callBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
             if (nativeRelay != null) nativeRelay.setMainUrl(url);
         }
