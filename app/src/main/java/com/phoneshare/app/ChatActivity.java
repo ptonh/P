@@ -187,8 +187,8 @@ public class ChatActivity extends Activity {
     private volatile boolean edgeOn = false;
     private volatile int topInset = 0;
     private int kbPad = 0;
-    private static final int KB_HOLD_MS = 0;
-    private static final boolean KB_FOLLOW = false;
+    private static final int KB_HOLD_MS = 100;
+    private static final boolean KB_FOLLOW = true;
     private boolean kbAnimating = false;
     private boolean followBroken = false;
     private int animTarget = 0;
@@ -196,7 +196,7 @@ public class ChatActivity extends Activity {
     private long animStartAt = 0L;
     private final java.util.HashSet<Integer> animImeValues = new java.util.HashSet<Integer>();
     private final java.util.ArrayList<long[]> kbSamples = new java.util.ArrayList<long[]>(); // [t, pad]
-    private int kbLagMs = 0;
+    private int kbLagMs = 110;
     private boolean animCapLogged = false;
     private long animEndAt = 0L;
     private boolean kbLagTailing = false;
@@ -232,14 +232,8 @@ public class ChatActivity extends Activity {
         }
     };
     private int lastIme = -1;
-    /** 上次写入的输入法判断摘要，仅变化时再记 */
-    private String lastImeJudgeKey = null;
-    /** 主线程页面回调写入的当前页 host，桥线程只读，不调 WebView */
-    private volatile String curHost = "";
     private boolean imeWorks = false;
     private int settledKb = 0;
-    /** 当前焦点输入框是否密码型（由 AppWebView.onCreateInputConnection 更新） */
-    private volatile boolean imePassword = false;
     private int heldKb = 0;
     private long heldSince = 0L;
     private long hideAt = 0L;
@@ -361,7 +355,7 @@ public class ChatActivity extends Activity {
         capturePermIntent(getIntent());
 
         root = new FrameLayout(this);
-        webView = new AppWebView(this);
+        webView = new WebView(this);
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
@@ -449,7 +443,7 @@ public class ChatActivity extends Activity {
                                     animCapLogged = false;
                                     animEndAt = 0L;
                                     animStartAt = android.os.SystemClock.uptimeMillis();
-                                    kbLagMs = 0;
+                                    kbLagMs = readKbLagMs();
                                     kbSamples.clear();
                                     kbSamples.add(new long[] { animStartAt, kbPad });
                                     try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
@@ -484,8 +478,10 @@ public class ChatActivity extends Activity {
                                     }
                                     String imePkg = "?";
                                     try {
-                                        String s = currentImeId();
-                                        if (s.length() > 0) imePkg = s;
+                                        String s = android.provider.Settings.Secure.getString(
+                                                getContentResolver(),
+                                                android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
+                                        if (s != null && s.length() > 0) imePkg = s;
                                     } catch (Throwable ignored) {}
                                     try {
                                         Logx.INSTANCE.add("[键盘跟随] 开始 t=" + android.os.SystemClock.uptimeMillis()
@@ -1392,6 +1388,19 @@ public class ChatActivity extends Activity {
         cbBg.setChecked(prefs.getBoolean("bg_on", true));
         box.addView(cbBg);
 
+        TextView tKbLag = new TextView(this);
+        tKbLag.setText("\n键盘跟随延迟（毫秒）（临时调试项）");
+        box.addView(tKbLag);
+        final EditText eKbLag = new EditText(this);
+        eKbLag.setSingleLine(true);
+        eKbLag.setInputType(InputType.TYPE_CLASS_NUMBER);
+        eKbLag.setHint("0~400，默认 110");
+        try {
+            eKbLag.setText(String.valueOf(prefs.getInt("kb_follow_lag_ms", 110)));
+        } catch (Throwable ignored) {
+            eKbLag.setText("110");
+        }
+        box.addView(eKbLag);
 
         TextView permTitle = new TextView(this);
         permTitle.setText("共享与控制权限");
@@ -1492,6 +1501,14 @@ public class ChatActivity extends Activity {
                         prefs.edit().putString("chat_url", chatUrl).putString("video_url", videoUrl)
                                 .putBoolean("show_poster", cbPoster.isChecked())
                                 .putBoolean("bg_on", cbBg.isChecked()).apply();
+                try {
+                    int lag = 110;
+                    try { lag = Integer.parseInt(eKbLag.getText().toString().trim()); } catch (Throwable ignored) {}
+                    if (lag < 0) lag = 0;
+                    if (lag > 400) lag = 400;
+                    prefs.edit().putInt("kb_follow_lag_ms", lag).apply();
+                    Logx.INSTANCE.add("[设置] 键盘跟随延迟=" + lag);
+                } catch (Throwable ignored) {}
 
                         boolean addrChanged = !chatUrl.equals(oldChat) || !videoUrl.equals(oldVideo);
                         boolean bgChanged = cbBg.isChecked() != oldBg;
@@ -1617,7 +1634,6 @@ public class ChatActivity extends Activity {
         @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             super.onPageStarted(view, url, favicon);
-            noteCurHost(url);
             // 启动图还在时保持；聊天 host 恢复上次沉浸；其它页重置
             if (splashShown && !splashRemoved) {
                 // keep
@@ -1654,7 +1670,6 @@ public class ChatActivity extends Activity {
         @Override
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
-            noteCurHost(url);
             if (splashShown && !splashRemoved) {
                 removeSplash(true);
             }
@@ -1966,7 +1981,6 @@ public class ChatActivity extends Activity {
     /** 与 applyKeyboardInset 共用的压制判断（raw overlap 相对 settledKb） */
     private boolean shouldSuppressKb(int rawOverlap, int screenH) {
         try {
-            if (imePassword) return false;
             if (settledKb <= 0) return false;
             if (rawOverlap <= settledKb) return false;
             long now = android.os.SystemClock.uptimeMillis();
@@ -1978,44 +1992,16 @@ public class ChatActivity extends Activity {
         }
     }
 
-    /** 仅用于读取当前输入框类型，不改变输入行为 */
-    private class AppWebView extends WebView {
-        AppWebView(android.content.Context c) {
-            super(c);
-        }
-
-        @Override
-        public android.view.inputmethod.InputConnection onCreateInputConnection(
-                android.view.inputmethod.EditorInfo outAttrs) {
-            android.view.inputmethod.InputConnection ic = super.onCreateInputConnection(outAttrs);
-            try {
-                int it = outAttrs != null ? outAttrs.inputType : 0;
-                int cls = it & android.text.InputType.TYPE_MASK_CLASS;
-                int var = it & android.text.InputType.TYPE_MASK_VARIATION;
-                boolean pwd = false;
-                if (cls == android.text.InputType.TYPE_CLASS_TEXT) {
-                    pwd = var == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-                            || var == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                            || var == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
-                } else if (cls == android.text.InputType.TYPE_CLASS_NUMBER) {
-                    pwd = var == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD;
-                }
-                if (pwd != imePassword) {
-                    imePassword = pwd;
-                    try {
-                        Logx.INSTANCE.add("[输入框] 密码型=" + (pwd ? "是" : "否")
-                                + " inputType=0x" + Integer.toHexString(it));
-                    } catch (Throwable ignored) {}
-                } else {
-                    imePassword = pwd;
-                }
-            } catch (Throwable ignored) {}
-            return ic;
+    private int readKbLagMs() {
+        try {
+            int v = prefs != null ? prefs.getInt("kb_follow_lag_ms", 110) : 110;
+            if (v < 0) v = 0;
+            if (v > 400) v = 400;
+            return v;
+        } catch (Throwable ignored) {
+            return 110;
         }
     }
-
-
-
 
     private int sampleLatest() {
         try {
@@ -2178,7 +2164,7 @@ public class ChatActivity extends Activity {
             if (rawKb != heldKb) {
                 if (heldKb > 0 && heldSince > 0L) {
                     heldMs = now - heldSince;
-                    if (heldMs >= 500L && !imePassword) {
+                    if (heldMs >= 500L) {
                         if (settledKb <= 0) settledKb = heldKb;
                         else settledKb = Math.min(settledKb, heldKb);
                     }
@@ -2526,39 +2512,6 @@ public class ChatActivity extends Activity {
 
 
 
-    /** 当前默认输入法组件 id，失败返回空串 */
-    private String currentImeId() {
-        try {
-            String s = android.provider.Settings.Secure.getString(
-                    getContentResolver(),
-                    android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
-            return s != null ? s : "";
-        } catch (Throwable ignored) {
-            return "";
-        }
-    }
-
-    /** 只在主线程页面回调里调用 */
-    private void noteCurHost(String url) {
-        try {
-            curHost = hostOf(url != null ? url : "");
-        } catch (Throwable ignored) {
-            curHost = "";
-        }
-    }
-
-    /** 结果（含原因、输入法 id）变化时写一行，不写网址和 host */
-    private void logImeJudge(String id, boolean yes, String reason) {
-        String key = (yes ? "1" : "0") + "|" + reason + "|" + id;
-        if (key.equals(lastImeJudgeKey)) return;
-        lastImeJudgeKey = key;
-        try {
-            Logx.INSTANCE.add("[输入法] id=" + id
-                    + " 谷歌键盘=" + (yes ? "是" : "否")
-                    + " 原因=" + reason);
-        } catch (Throwable ignored) {}
-    }
-
     public class HostBridge {
         @JavascriptInterface
         public void save(String name, String mime, String dataUrl) {
@@ -2813,36 +2766,6 @@ public class ChatActivity extends Activity {
                     } catch (Throwable ignored) {}
                 }
             });
-        }
-
-
-        @JavascriptInterface
-        public boolean imeIsGboard() {
-            try {
-                String h = curHost != null ? curHost : "";
-                String chatH = hostOf(chatUrl != null ? chatUrl : "");
-                if (chatH.length() == 0 || !h.equals(chatH)) {
-                    logImeJudge("", false, "页面host不符");
-                    return false;
-                }
-                String id = currentImeId();
-                boolean yes = id.startsWith("com.google.android.inputmethod.latin/");
-                logImeJudge(id, yes, yes ? "谷歌键盘" : "非谷歌输入法");
-                return yes;
-            } catch (Throwable t) {
-                String msg = t.getClass().getSimpleName() + ":" + String.valueOf(t.getMessage());
-                String key = "x|" + msg;
-                if (!key.equals(lastImeJudgeKey)) {
-                    lastImeJudgeKey = key;
-                    try {
-                        Logx.INSTANCE.add("[输入法] 判断异常 " + msg);
-                    } catch (Throwable ignored) {}
-                    try {
-                        Logx.INSTANCE.add("[输入法] id= 谷歌键盘=否 原因=判断异常");
-                    } catch (Throwable ignored) {}
-                }
-                return false;
-            }
         }
 
         @JavascriptInterface

@@ -127,6 +127,16 @@ object NativeShare {
 
     fun isCapturing(): Boolean = capturerRunning
 
+    /** 本机摄像头（LocalCam）复用同一个 PeerConnectionFactory / EglBase / 事件通道 */
+    fun sharedFactory(ctx: Context): PeerConnectionFactory? {
+        ensureFactory(ctx)
+        return factory
+    }
+
+    fun sharedEgl(): EglBase? = egl
+
+    fun emitExternal(o: JSONObject) = emit(o)
+
     /** 重送最近一帧（I420 拷贝），促使编码器出关键帧 */
     fun refresh(): String {
         if (!capturerRunning) return "err:idle"
