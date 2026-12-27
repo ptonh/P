@@ -18,6 +18,7 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
+import org.webrtc.CameraVideoCapturer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -53,6 +54,10 @@ class ZoomCameraCapturer(
     private var curZoom = 1f
     @Volatile private var sensorRect: Rect? = null
     @Volatile private var disposed = false
+
+    /** 可选：摄像头丢失 / 出第一帧时通知（RtcSession 的“摄像头丢失自动重试”用）；LocalCam、NativeShare 不设置 */
+    @Volatile var events: CameraVideoCapturer.CameraEventsHandler? = null
+    @Volatile private var firstFramePending = true
 
     fun zoomRange(): Pair<Float, Float> = Pair(minZoom, maxZoom)
     fun currentZoom(): Float = curZoom
@@ -192,12 +197,17 @@ class ZoomCameraCapturer(
         sensorRect = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         computeZoomRange()
         helper.setTextureSize(w, h)
+        firstFramePending = true
         helper.startListening(object : VideoSink {
             override fun onFrame(frame: VideoFrame?) {
                 if (frame == null) return
                 try {
                     obs.onFrameCaptured(frame)
                 } catch (_: Throwable) {}
+                if (firstFramePending) {
+                    firstFramePending = false
+                    try { events?.onFirstFrameAvailable() } catch (_: Throwable) {}
+                }
             }
         })
         obs.onCapturerStarted(true)
@@ -244,11 +254,13 @@ class ZoomCameraCapturer(
                 if (camera === device) camera = null
                 running.set(false)
                 try { obs.onCapturerStopped() } catch (_: Throwable) {}
+                try { events?.onCameraDisconnected() } catch (_: Throwable) {}
             }
             override fun onError(device: CameraDevice, error: Int) {
                 try { device.close() } catch (_: Throwable) {}
                 openErr = IllegalStateException("cam err $error")
                 latch.countDown()
+                try { events?.onCameraError("cam err $error") } catch (_: Throwable) {}
             }
         }, cbH)
         val ok = latch.await(5, TimeUnit.SECONDS)
