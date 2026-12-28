@@ -27,6 +27,7 @@ import org.webrtc.DataChannel
 import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
+import org.webrtc.HardwareVideoEncoderFactory
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
@@ -103,6 +104,8 @@ object NativeCall {
     @Volatile private var camLost = false
     @Volatile private var camOffByUser = false
     @Volatile private var rawFrameKey = ""
+    @Volatile private var orientBad = 0
+    @Volatile private var diagDone = false
     private var lastCamRetryAt = 0L
     private var camRetryFails = 0
     @Volatile private var micOn = true
@@ -117,7 +120,7 @@ object NativeCall {
 
     // ---- 渲染 ----
     // 三个渲染槽：0=大画面(WebView 下面) 1=小窗(WebView 下面，压在大画面上) 2=大画面(WebView 上面，小窗模式用)
-    private val views = arrayOfNulls<SurfaceViewRenderer>(3)
+    private val views = arrayOfNulls<View>(3)
     private val slotSrc = arrayOf("remote", "remote", "local")
     @Volatile private var viewFrame: JSONObject? = null   // 聊天页报告：{layer, frame:{x,y,w,h}, win:{x,y,w,h,radius}}
     @Volatile private var viewLocal: JSONObject? = null   // 视频页直接报告：{iw, ih, swapped, local:{...}, remote:{...}}
@@ -191,7 +194,7 @@ object NativeCall {
             if (f == null) return
             for (i in 0 until 3) {
                 if (NativeCall.slotSrc[i] == src) {
-                    try { NativeCall.views[i]?.onFrame(f) } catch (_: Throwable) {}
+                    try { (NativeCall.views[i] as? VideoSink)?.onFrame(f) } catch (_: Throwable) {}
                 }
             }
             if (src == "remote") {
@@ -247,6 +250,12 @@ object NativeCall {
         .put("fecSwitch", false)
         .put("setParams", true)
         .put("stats", true)
+        .put("hwCodecs", JSONArray(hwCodecs()))
+
+    /** 这台手机有硬件编码器的编码名（如 H264、VP8）；没有就是空。硬件编码比软件编码省电、不烫。 */
+    private fun hwCodecs(): List<String> = try {
+        HardwareVideoEncoderFactory(egl?.eglBaseContext, true, true).supportedCodecs.map { it.name.uppercase() }.distinct()
+    } catch (_: Throwable) { emptyList() }
 
     private fun camZoomApprox(ctx: Context, front: Boolean): JSONObject? {
         try {
@@ -312,6 +321,8 @@ object NativeCall {
         failSince = 0L
         camRetryFails = 0
         tickN = 0
+        orientBad = 0
+        diagDone = false
         val t = HandlerThread("native-call")
         t.start()
         thread = t
@@ -421,6 +432,19 @@ object NativeCall {
                 override fun onFrameCaptured(frame: VideoFrame?) {
                     inner.onFrameCaptured(frame)
                     if (frame != null) {
+                        // 屏幕是竖的但帧是横的（或反过来）：多半是旋转标记没生效，连续几帧都这样就自动加 90° 修正
+                        if (!c.legacyCap && capW > 0 && capH > 0 && !expectStop) {
+                            val wantPortrait = capH > capW
+                            val gotPortrait = frame.rotatedHeight > frame.rotatedWidth
+                            if (wantPortrait != gotPortrait) {
+                                orientBad++
+                                if (orientBad == 8) {
+                                    log("取景方向和屏幕不一致（要" + (if (wantPortrait) "竖" else "横") + "画面，实际帧 " +
+                                        frame.rotatedWidth + "x" + frame.rotatedHeight + "，旋转标记 " + frame.rotation + "°），自动修正 90°")
+                                    try { capturer?.addRotationOffset(90) } catch (_: Throwable) {}
+                                }
+                            } else orientBad = 0
+                        }
                         val key = frame.rotatedWidth.toString() + "x" + frame.rotatedHeight + "/" + frame.rotation
                         if (key != rawFrameKey) {
                             rawFrameKey = key
@@ -454,6 +478,44 @@ object NativeCall {
             videoSource = null
             videoTrack = null
             return false
+        }
+    }
+
+    /** 连接后 4 秒写一次发送端诊断：收发器方向、视频轨状态、有没有 outbound-rtp，用来查"没有发送画面"。 */
+    private fun diagSend() {
+        try {
+            val p = pc ?: return
+            for (t in p.transceivers) {
+                val tr = t.sender?.track()
+                log("发送诊断 " + t.mediaType + " mid=" + t.mid + " 方向=" + t.direction + " 已协商=" + t.currentDirection +
+                    " 发送轨=" + (if (tr == null) "无" else tr.id() + "/enabled=" + tr.enabled()))
+            }
+            log("发送诊断 采集=" + (capturer != null) + " 摄像头关=" + camOffByUser + " 丢失=" + camLost + " 帧=" + rawFrameKey)
+            val ld = p.localDescription?.description ?: ""
+            var inVideo = false
+            for (line in ld.split("\n")) {
+                val l = line.trim()
+                if (l.startsWith("m=")) inVideo = l.startsWith("m=video")
+                else if (inVideo && (l == "a=sendrecv" || l == "a=sendonly" || l == "a=recvonly" || l == "a=inactive")) {
+                    log("发送诊断 本端 SDP 视频方向 " + l)
+                }
+            }
+            p.getStats { report ->
+                var found = false
+                for (st in report.statsMap.values) {
+                    if (st.type == "outbound-rtp") {
+                        val kind = (st.members["kind"] ?: st.members["mediaType"])?.toString()
+                        if (kind == "video") {
+                            found = true
+                            log("发送诊断 视频 outbound-rtp 已发 " + st.members["bytesSent"] + " 字节，编码 " +
+                                st.members["framesEncoded"] + " 帧，编码器 " + st.members["encoderImplementation"])
+                        }
+                    }
+                }
+                if (!found) log("发送诊断 没有视频 outbound-rtp（没有在发视频）")
+            }
+        } catch (e: Throwable) {
+            log("发送诊断失败: " + e.message)
         }
     }
 
@@ -508,6 +570,10 @@ object NativeCall {
             override fun onStandardizedIceConnectionChange(s: PeerConnection.IceConnectionState?) {}
             override fun onConnectionChange(s: PeerConnection.PeerConnectionState?) {
                 connState = w3c(s?.name); emitPcState()
+                if (connState == "connected" && !diagDone) {
+                    diagDone = true
+                    h?.postDelayed({ diagSend() }, 4000L)
+                }
                 if (connState == "failed" || connState == "closed") {
                     if (failSince == 0L) failSince = SystemClock.elapsedRealtime()
                 } else failSince = 0L
@@ -1267,12 +1333,7 @@ object NativeCall {
         val fr = viewFrame
         val lc = viewLocal
         val layer = fr?.optString("layer", "none") ?: "none"
-        if (layer != lastLayer) {
-            // 换层时把"在上面"的两个画面重建，保证叠放顺序固定：大画面在下，小窗在上
-            releaseSlot(1)
-            releaseSlot(2)
-            lastLayer = layer
-        }
+        if (layer != lastLayer) lastLayer = layer
         val frame = fr?.optJSONObject("frame")
         val win = fr?.optJSONObject("win")
         val loc = lc?.optJSONObject("local")
@@ -1316,7 +1377,12 @@ object NativeCall {
     private fun releaseSlot(i: Int) {
         val v = views[i] ?: return
         try { (v.parent as? ViewGroup)?.removeView(v) } catch (_: Throwable) {}
-        try { v.release() } catch (_: Throwable) {}
+        try {
+            when (v) {
+                is SurfaceViewRenderer -> v.release()
+                is NcTextureRenderer -> v.release()
+            }
+        } catch (_: Throwable) {}
         views[i] = null
     }
 
@@ -1342,23 +1408,35 @@ object NativeCall {
         slotSrc[slot] = spec?.optString("src", "remote") ?: "remote"
         if (r == null) {
             val ectx = egl?.eglBaseContext ?: return
-            val nr = SurfaceViewRenderer(chat)
+            val lp = FrameLayout.LayoutParams(w, hh)
+            var nv: View? = null
             try {
-                if (slot != 0) nr.setZOrderOnTop(true)
-                nr.init(ectx, null)
-                nr.setEnableHardwareScaler(true)
+                if (slot == 0) {
+                    val nr = SurfaceViewRenderer(chat)
+                    nr.init(ectx, null)
+                    nr.setEnableHardwareScaler(true)
+                    nr.isClickable = false
+                    nr.isFocusable = false
+                    root.addView(nr, root.indexOfChild(wv).let { if (it < 0) 0 else it }, lp)
+                    nv = nr
+                } else {
+                    val nr = NcTextureRenderer(chat)
+                    nr.init(ectx)
+                    nr.isClickable = false
+                    nr.isFocusable = false
+                    root.addView(nr, root.childCount, lp)
+                    // 小窗（槽 2）必须在大画面（槽 1）上面：槽 1 后创建时把槽 2 提到最上
+                    if (slot == 1) views[2]?.bringToFront()
+                    nv = nr
+                }
             } catch (e: Throwable) {
                 log("渲染器初始化失败: " + e.message)
                 return
             }
-            nr.isClickable = false
-            nr.isFocusable = false
-            val lp = FrameLayout.LayoutParams(w, hh)
-            val idx = if (slot == 0) root.indexOfChild(wv).let { if (it < 0) 0 else it } else root.childCount
-            root.addView(nr, idx, lp)
-            r = nr
-            views[slot] = nr
-            log("渲染器已创建 槽" + slot)
+            val made = nv ?: return
+            r = made
+            views[slot] = made
+            log("渲染器已创建 槽" + slot + (if (slot == 0) "（SurfaceView）" else "（TextureView，可圆角）"))
         }
         // 位置用平移，大小变了才改布局：拖动时不用每次重新布局
         val lp = (r.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(w, hh)
@@ -1372,11 +1450,13 @@ object NativeCall {
         r.translationX = wv.left + x * dens
         r.translationY = wv.top + y * dens
         val fit = spec?.optString("fit", "cover") ?: "cover"
-        r.setScalingType(
-            if (fit == "contain") RendererCommon.ScalingType.SCALE_ASPECT_FIT
-            else RendererCommon.ScalingType.SCALE_ASPECT_FILL
-        )
-        r.setMirror(false)
+        (r as? SurfaceViewRenderer)?.let {
+            it.setScalingType(
+                if (fit == "contain") RendererCommon.ScalingType.SCALE_ASPECT_FIT
+                else RendererCommon.ScalingType.SCALE_ASPECT_FILL
+            )
+            it.setMirror(false)
+        }
         val rad = ((spec?.optDouble("radius", 0.0) ?: 0.0) * dens).toFloat()
         if ((r.tag as? Float) != rad) {
             r.tag = rad
@@ -1394,12 +1474,7 @@ object NativeCall {
     }
 
     private fun releaseViews() {
-        for (i in 0 until 3) {
-            val v = views[i] ?: continue
-            try { (v.parent as? ViewGroup)?.removeView(v) } catch (_: Throwable) {}
-            try { v.release() } catch (_: Throwable) {}
-            views[i] = null
-        }
+        for (i in 0 until 3) releaseSlot(i)
         slotSrc[0] = "remote"; slotSrc[1] = "remote"; slotSrc[2] = "local"
         lastLayer = "none"
         try {

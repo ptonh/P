@@ -46,6 +46,8 @@ class ZoomCameraCapturer(
     @Volatile private var previewBuilder: CaptureRequest.Builder? = null
     @Volatile private var cameraId: String? = null
     @Volatile private var chars: CameraCharacteristics? = null
+    @Volatile private var rotBase = 0      // 按传感器方向和屏幕方向算出的帧旋转
+    @Volatile private var rotOffset = 0    // 运行中发现方向不对时叠加的修正（90 的倍数）
     private var width = 720
     private var height = 1280
     private var fps = 30
@@ -83,6 +85,7 @@ class ZoomCameraCapturer(
                 val f = fps
                 internalStop()
                 facingFront = front
+                rotOffset = 0   // 前后置的方向修正各自重新判断
                 if (was) {
                     try {
                         openAndStart(w, h, f)
@@ -201,8 +204,9 @@ class ZoomCameraCapturer(
             val sz = chooseStreamSize(w, h)
             if (sz != null) { tw = sz.first; th = sz.second }
             val rot = frameRotationDegrees()
-            try { helper.setFrameRotation(rot) } catch (_: Throwable) {}
-            logCaptureDiag(w, h, tw, th, rot)
+            rotBase = rot
+            try { helper.setFrameRotation((rot + rotOffset) % 360) } catch (_: Throwable) {}
+            logCaptureDiag(w, h, tw, th, (rot + rotOffset) % 360)
         } else {
             try { helper.setFrameRotation(0) } catch (_: Throwable) {}
             Logx.add("[取景] 旧模式：直接要求 ${w}x${h}")
@@ -282,6 +286,13 @@ class ZoomCameraCapturer(
     }
 
     /** 在摄像头支持的输出尺寸里挑和目标比例最接近的；其中优先挑不小于目标的最小一个，没有就取最大的。返回横向尺寸。 */
+    /** 运行中发现画面方向和屏幕不一致（比如横着的画面被当成竖着）时，叠加 90° 修正，立即对后面的帧生效。 */
+    fun addRotationOffset(deg: Int) {
+        rotOffset = (rotOffset + deg) % 360
+        try { surfaceHelper?.setFrameRotation((rotBase + rotOffset) % 360) } catch (_: Throwable) {}
+        Logx.add("[取景] 方向修正：基础旋转${rotBase}° + 修正${rotOffset}° = ${(rotBase + rotOffset) % 360}°")
+    }
+
     private fun chooseStreamSize(w: Int, h: Int): Pair<Int, Int>? {
         return try {
             val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
