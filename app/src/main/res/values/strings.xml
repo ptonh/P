@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">私语</string>
+    <string name="shortcut_settings">设置地址</string>
+    <string name="icon_chunlian">纯恋</string>
+    <string name="icon_qingchuan">清川</string>
+    <string name="icon_lianzhi">恋枝</string>
+</resources>
