@@ -62,6 +62,8 @@ import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import java.util.Map;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -187,7 +189,7 @@ public class ChatActivity extends Activity {
     private volatile boolean edgeOn = false;
     private volatile int topInset = 0;
     private int kbPad = 0;
-    private static final int KB_HOLD_MS = 100;
+    private static final int KB_HOLD_MS = 0;
     private static final boolean KB_FOLLOW = false;
     private boolean kbAnimating = false;
     private boolean followBroken = false;
@@ -196,7 +198,7 @@ public class ChatActivity extends Activity {
     private long animStartAt = 0L;
     private final java.util.HashSet<Integer> animImeValues = new java.util.HashSet<Integer>();
     private final java.util.ArrayList<long[]> kbSamples = new java.util.ArrayList<long[]>(); // [t, pad]
-    private int kbLagMs = 110;
+    private int kbLagMs = 0;
     private boolean animCapLogged = false;
     private long animEndAt = 0L;
     private boolean kbLagTailing = false;
@@ -232,8 +234,14 @@ public class ChatActivity extends Activity {
         }
     };
     private int lastIme = -1;
+    /** 上次写入的输入法判断摘要，仅变化时再记 */
+    private String lastImeJudgeKey = null;
+    /** 主线程页面回调写入的当前页 host，桥线程只读，不调 WebView */
+    private volatile String curHost = "";
     private boolean imeWorks = false;
     private int settledKb = 0;
+    /** 当前焦点输入框是否密码型（由 AppWebView.onCreateInputConnection 更新） */
+    private volatile boolean imePassword = false;
     private int heldKb = 0;
     private long heldSince = 0L;
     private long hideAt = 0L;
@@ -254,6 +262,15 @@ public class ChatActivity extends Activity {
             } catch (Throwable ignored) {}
         }
     };
+    private boolean kbPreWaiting = false;
+    private int kbPrePad = 0;
+    private long kbPreId = 0L;
+    private long kbPreAt = 0L;
+    private final Runnable kbPreTimeout = new Runnable() {
+        @Override public void run() {
+            finishKbPre("超时");
+        }
+    };
     // 仅诊断用，不改行为
     private int lastRawImeKb = -1;
     private int lastRawVisKb = -1;
@@ -264,9 +281,9 @@ public class ChatActivity extends Activity {
     private AppChrome chrome;
     private SharedPreferences prefs;
     private ShareBridge shareBridge;
-    private CallBridge callBridge;   // 原生通话桥（window.AndroidCall）
     private NativeLan nativeLan;
     private NativeRelay nativeRelay;
+    private LocalMedia localMedia;
     private AlertDialog settingsDialog;
     private android.widget.Button btnControlPerm;
     private android.widget.Button btnOverlayPerm;
@@ -334,6 +351,7 @@ public class ChatActivity extends Activity {
         if (videoUrl.length() > 0) videoHost = hostOf(videoUrl);
         if (chatHost.length() > 0) runtimeHosts.add(chatHost);
         if (videoHost.length() > 0) runtimeHosts.add(videoHost);
+        localMedia = new LocalMedia(this);
 
         Notifier.init(this);
         new Thread(new Runnable() { public void run() { try { LanFetcher.cleanupStale(ChatActivity.this); } catch (Throwable ignored) {} } }).start(); // 安卓 13 会在这时弹出"允许通知"
@@ -356,7 +374,7 @@ public class ChatActivity extends Activity {
         capturePermIntent(getIntent());
 
         root = new FrameLayout(this);
-        webView = new WebView(this);
+        webView = new AppWebView(this);
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
@@ -444,7 +462,7 @@ public class ChatActivity extends Activity {
                                     animCapLogged = false;
                                     animEndAt = 0L;
                                     animStartAt = android.os.SystemClock.uptimeMillis();
-                                    kbLagMs = readKbLagMs();
+                                    kbLagMs = 0;
                                     kbSamples.clear();
                                     kbSamples.add(new long[] { animStartAt, kbPad });
                                     try { root.removeCallbacks(kbRecheck); } catch (Throwable ignored) {}
@@ -479,10 +497,8 @@ public class ChatActivity extends Activity {
                                     }
                                     String imePkg = "?";
                                     try {
-                                        String s = android.provider.Settings.Secure.getString(
-                                                getContentResolver(),
-                                                android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
-                                        if (s != null && s.length() > 0) imePkg = s;
+                                        String s = currentImeId();
+                                        if (s.length() > 0) imePkg = s;
                                     } catch (Throwable ignored) {}
                                     try {
                                         Logx.INSTANCE.add("[键盘跟随] 开始 t=" + android.os.SystemClock.uptimeMillis()
@@ -854,7 +870,6 @@ public class ChatActivity extends Activity {
             } catch (Throwable ignored) {}
             try {
                 if (shareBridge != null) shareBridge.release();
-                if (callBridge != null) callBridge.release();
                 if (nativeLan != null) nativeLan.release();
                 if (nativeRelay != null) nativeRelay.release();
             } catch (Throwable ignored) {}
@@ -1208,22 +1223,6 @@ public class ChatActivity extends Activity {
         webView.addJavascriptInterface(nativeRelay, "NativeRelay");
         if (nativeRelay != null) nativeRelay.setMainUrl(chatUrl);
 
-        // 原生通话桥：页面通过 window.AndroidCall 驱动 NativeCall（信令仍在页面里）
-        callBridge = new CallBridge(this, webView, new ShareBridge.HostsProvider() {
-            @Override
-            public java.util.Set<String> allowedHosts() {
-                java.util.HashSet<String> s = new java.util.HashSet<String>();
-                if (chatHost.length() > 0) s.add(chatHost);
-                if (videoHost.length() > 0) s.add(videoHost);
-                String vh = hostOf(videoUrl);
-                if (vh.length() > 0) s.add(vh);
-                synchronized (runtimeHosts) { s.addAll(runtimeHosts); }
-                return s;
-            }
-        });
-        webView.addJavascriptInterface(callBridge, "AndroidCall");
-        if (callBridge != null) callBridge.setMainUrl(chatUrl);
-
         try {
             if (Build.VERSION.SDK_INT >= 26) {
                 webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false);
@@ -1406,19 +1405,6 @@ public class ChatActivity extends Activity {
         cbBg.setChecked(prefs.getBoolean("bg_on", true));
         box.addView(cbBg);
 
-        TextView tKbLag = new TextView(this);
-        tKbLag.setText("\n键盘跟随延迟（毫秒）（临时调试项）");
-        box.addView(tKbLag);
-        final EditText eKbLag = new EditText(this);
-        eKbLag.setSingleLine(true);
-        eKbLag.setInputType(InputType.TYPE_CLASS_NUMBER);
-        eKbLag.setHint("0~400，默认 110");
-        try {
-            eKbLag.setText(String.valueOf(prefs.getInt("kb_follow_lag_ms", 110)));
-        } catch (Throwable ignored) {
-            eKbLag.setText("110");
-        }
-        box.addView(eKbLag);
 
         TextView permTitle = new TextView(this);
         permTitle.setText("共享与控制权限");
@@ -1464,6 +1450,16 @@ public class ChatActivity extends Activity {
         box.addView(btnAppInfo);
 
         refreshPermButtons();
+
+        android.widget.Button btnIcon = new android.widget.Button(this);
+        btnIcon.setText("更换图标");
+        btnIcon.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                IconSwitcher.show(ChatActivity.this);
+            }
+        });
+        box.addView(btnIcon);
 
         android.widget.Button btnLan = new android.widget.Button(this);
         btnLan.setText("局域网测试（调试）");
@@ -1519,14 +1515,6 @@ public class ChatActivity extends Activity {
                         prefs.edit().putString("chat_url", chatUrl).putString("video_url", videoUrl)
                                 .putBoolean("show_poster", cbPoster.isChecked())
                                 .putBoolean("bg_on", cbBg.isChecked()).apply();
-                try {
-                    int lag = 110;
-                    try { lag = Integer.parseInt(eKbLag.getText().toString().trim()); } catch (Throwable ignored) {}
-                    if (lag < 0) lag = 0;
-                    if (lag > 400) lag = 400;
-                    prefs.edit().putInt("kb_follow_lag_ms", lag).apply();
-                    Logx.INSTANCE.add("[设置] 键盘跟随延迟=" + lag);
-                } catch (Throwable ignored) {}
 
                         boolean addrChanged = !chatUrl.equals(oldChat) || !videoUrl.equals(oldVideo);
                         boolean bgChanged = cbBg.isChecked() != oldBg;
@@ -1650,8 +1638,53 @@ public class ChatActivity extends Activity {
         }
 
         @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            try {
+                if (request == null || localMedia == null) {
+                    return super.shouldInterceptRequest(view, request);
+                }
+                if (!"GET".equalsIgnoreCase(request.getMethod())) {
+                    return super.shouldInterceptRequest(view, request);
+                }
+                Uri u = request.getUrl();
+                if (u == null) return super.shouldInterceptRequest(view, request);
+                String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+                if (!"https".equals(scheme)) return super.shouldInterceptRequest(view, request);
+                String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.ROOT);
+                String ch = chatHost == null ? "" : chatHost.toLowerCase(Locale.ROOT);
+                if (ch.length() == 0 || !host.equals(ch)) {
+                    return super.shouldInterceptRequest(view, request);
+                }
+                String path = u.getPath() == null ? "" : u.getPath();
+                if (!path.startsWith("/__local/")) {
+                    return super.shouldInterceptRequest(view, request);
+                }
+                String key = path.substring("/__local/".length());
+                try {
+                    key = java.net.URLDecoder.decode(key, "UTF-8");
+                } catch (Throwable ignored) {}
+                String range = null;
+                try {
+                    Map<String, String> hdrs = request.getRequestHeaders();
+                    if (hdrs != null) {
+                        for (Map.Entry<String, String> e : hdrs.entrySet()) {
+                            if (e.getKey() != null && e.getKey().equalsIgnoreCase("Range")) {
+                                range = e.getValue();
+                                break;
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return localMedia.serveLocal(key, range);
+            } catch (Throwable t) {
+                return super.shouldInterceptRequest(view, request);
+            }
+        }
+
+        @Override
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             super.onPageStarted(view, url, favicon);
+            noteCurHost(url);
             // 启动图还在时保持；聊天 host 恢复上次沉浸；其它页重置
             if (splashShown && !splashRemoved) {
                 // keep
@@ -1679,7 +1712,6 @@ public class ChatActivity extends Activity {
                 } catch (Throwable ignored) {}
             }
             if (shareBridge != null) shareBridge.setMainUrl(url);
-            if (callBridge != null) callBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
             if (nativeRelay != null) nativeRelay.setMainUrl(url);
             webView.setKeepScreenOn(false);
@@ -1689,12 +1721,12 @@ public class ChatActivity extends Activity {
         @Override
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
+            noteCurHost(url);
             if (splashShown && !splashRemoved) {
                 removeSplash(true);
             }
             try { pushSatCss(); } catch (Throwable ignored) {}
             if (shareBridge != null) shareBridge.setMainUrl(url);
-            if (callBridge != null) callBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
             if (nativeRelay != null) nativeRelay.setMainUrl(url);
             noteRuntimeHost(url);
@@ -1713,7 +1745,6 @@ public class ChatActivity extends Activity {
         public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
             super.doUpdateVisitedHistory(view, url, isReload);
             if (shareBridge != null) shareBridge.setMainUrl(url);
-            if (callBridge != null) callBridge.setMainUrl(url);
             if (nativeLan != null) nativeLan.setMainUrl(url);
             if (nativeRelay != null) nativeRelay.setMainUrl(url);
         }
@@ -2002,6 +2033,7 @@ public class ChatActivity extends Activity {
     /** 与 applyKeyboardInset 共用的压制判断（raw overlap 相对 settledKb） */
     private boolean shouldSuppressKb(int rawOverlap, int screenH) {
         try {
+            if (imePassword) return false;
             if (settledKb <= 0) return false;
             if (rawOverlap <= settledKb) return false;
             long now = android.os.SystemClock.uptimeMillis();
@@ -2013,16 +2045,44 @@ public class ChatActivity extends Activity {
         }
     }
 
-    private int readKbLagMs() {
-        try {
-            int v = prefs != null ? prefs.getInt("kb_follow_lag_ms", 110) : 110;
-            if (v < 0) v = 0;
-            if (v > 400) v = 400;
-            return v;
-        } catch (Throwable ignored) {
-            return 110;
+    /** 仅用于读取当前输入框类型，不改变输入行为 */
+    private class AppWebView extends WebView {
+        AppWebView(android.content.Context c) {
+            super(c);
+        }
+
+        @Override
+        public android.view.inputmethod.InputConnection onCreateInputConnection(
+                android.view.inputmethod.EditorInfo outAttrs) {
+            android.view.inputmethod.InputConnection ic = super.onCreateInputConnection(outAttrs);
+            try {
+                int it = outAttrs != null ? outAttrs.inputType : 0;
+                int cls = it & android.text.InputType.TYPE_MASK_CLASS;
+                int var = it & android.text.InputType.TYPE_MASK_VARIATION;
+                boolean pwd = false;
+                if (cls == android.text.InputType.TYPE_CLASS_TEXT) {
+                    pwd = var == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                            || var == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                            || var == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD;
+                } else if (cls == android.text.InputType.TYPE_CLASS_NUMBER) {
+                    pwd = var == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+                }
+                if (pwd != imePassword) {
+                    imePassword = pwd;
+                    try {
+                        Logx.INSTANCE.add("[输入框] 密码型=" + (pwd ? "是" : "否")
+                                + " inputType=0x" + Integer.toHexString(it));
+                    } catch (Throwable ignored) {}
+                } else {
+                    imePassword = pwd;
+                }
+            } catch (Throwable ignored) {}
+            return ic;
         }
     }
+
+
+
 
     private int sampleLatest() {
         try {
@@ -2185,7 +2245,7 @@ public class ChatActivity extends Activity {
             if (rawKb != heldKb) {
                 if (heldKb > 0 && heldSince > 0L) {
                     heldMs = now - heldSince;
-                    if (heldMs >= 500L) {
+                    if (heldMs >= 500L && !imePassword) {
                         if (settledKb <= 0) settledKb = heldKb;
                         else settledKb = Math.min(settledKb, heldKb);
                     }
@@ -2286,6 +2346,10 @@ public class ChatActivity extends Activity {
                 }
             }
 
+            if (kbPreWaiting) {
+                if (pad <= 0) cancelKbPre(); else kbPrePad = pad;
+                return;
+            }
             if (pad != kbPad) {
                 try {
                     String holdExtra = holding
@@ -2303,6 +2367,9 @@ public class ChatActivity extends Activity {
                             + " held=" + heldMs + "毫秒"
                             + holdExtra);
                 } catch (Throwable ignored) {}
+                if (kbPad == 0 && pad > 0 && startKbPre(pad)) {
+                    return;
+                }
                 kbPad = pad;
                 updateWebViewTopMargin();
             }
@@ -2310,6 +2377,59 @@ public class ChatActivity extends Activity {
         }
     }
 
+    /** 窗口马上要从 0 缩到 pad：先通知页面，返回 true 表示已进入等待（调用处不要再缩窗口） */
+    private boolean startKbPre(int pad) {
+        try {
+            if (webView == null || root == null || KB_FOLLOW) return false;
+            kbPreWaiting = true;
+            kbPrePad = pad;
+            kbPreAt = android.os.SystemClock.uptimeMillis();
+            final long id = ++kbPreId;
+            runJs("try{window.__kbPre&&window.__kbPre(" + pad + ")}catch(e){}");
+            webView.postVisualStateCallback(id, new android.webkit.WebView.VisualStateCallback() {
+                @Override public void onComplete(long requestId) {
+                    if (requestId == kbPreId) finishKbPre("页面就绪");
+                }
+            });
+            root.postDelayed(kbPreTimeout, 80L);
+            try {
+                Logx.INSTANCE.add("[键盘提前] 通知页面 t=" + kbPreAt + " pad=" + pad);
+            } catch (Throwable ignored) {}
+            return true;
+        } catch (Throwable t) {
+            kbPreWaiting = false;
+            return false;
+        }
+    }
+
+    private void finishKbPre(String why) {
+        try {
+            if (!kbPreWaiting) return;
+            kbPreWaiting = false;
+            kbPreId++;
+            try { root.removeCallbacks(kbPreTimeout); } catch (Throwable ignored) {}
+            long now = android.os.SystemClock.uptimeMillis();
+            try {
+                Logx.INSTANCE.add("[键盘提前] 缩小窗口 t=" + now + " 等了=" + (now - kbPreAt)
+                        + "毫秒 原因=" + why + " pad=" + kbPrePad);
+            } catch (Throwable ignored) {}
+            kbPad = kbPrePad;
+            updateWebViewTopMargin();
+        } catch (Throwable ignored) {}
+    }
+
+    private void cancelKbPre() {
+        try {
+            if (!kbPreWaiting) return;
+            kbPreWaiting = false;
+            kbPreId++;
+            try { root.removeCallbacks(kbPreTimeout); } catch (Throwable ignored) {}
+            runJs("try{window.__kbPre&&window.__kbPre(0)}catch(e){}");
+            try {
+                Logx.INSTANCE.add("[键盘提前] 取消 等待期间键盘收起了");
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
 
     private void pushSatCss() {
         try {
@@ -2532,6 +2652,50 @@ public class ChatActivity extends Activity {
     }
 
 
+
+    /** 当前默认输入法组件 id，失败返回空串 */
+    private String currentImeId() {
+        try {
+            String s = android.provider.Settings.Secure.getString(
+                    getContentResolver(),
+                    android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
+            return s != null ? s : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    /** 只在主线程页面回调里调用 */
+    private void noteCurHost(String url) {
+        try {
+            curHost = hostOf(url != null ? url : "");
+        } catch (Throwable ignored) {
+            curHost = "";
+        }
+    }
+
+    /** 桥方法来源校验：主线程缓存的 curHost 须等于聊天域名 */
+    private boolean bridgeChatHostOk() {
+        try {
+            String h = curHost != null ? curHost : "";
+            String chatH = hostOf(chatUrl != null ? chatUrl : "");
+            return chatH.length() > 0 && h.equals(chatH);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 结果（含原因、输入法 id）变化时写一行，不写网址和 host */
+    private void logImeJudge(String id, boolean yes, String reason) {
+        String key = (yes ? "1" : "0") + "|" + reason + "|" + id;
+        if (key.equals(lastImeJudgeKey)) return;
+        lastImeJudgeKey = key;
+        try {
+            Logx.INSTANCE.add("[输入法] id=" + id
+                    + " 谷歌键盘=" + (yes ? "是" : "否")
+                    + " 原因=" + reason);
+        } catch (Throwable ignored) {}
+    }
 
     public class HostBridge {
         @JavascriptInterface
@@ -2789,6 +2953,36 @@ public class ChatActivity extends Activity {
             });
         }
 
+
+        @JavascriptInterface
+        public boolean imeIsGboard() {
+            try {
+                String h = curHost != null ? curHost : "";
+                String chatH = hostOf(chatUrl != null ? chatUrl : "");
+                if (chatH.length() == 0 || !h.equals(chatH)) {
+                    logImeJudge("", false, "页面host不符");
+                    return false;
+                }
+                String id = currentImeId();
+                boolean yes = id.startsWith("com.google.android.inputmethod.latin/");
+                logImeJudge(id, yes, yes ? "谷歌键盘" : "非谷歌输入法");
+                return yes;
+            } catch (Throwable t) {
+                String msg = t.getClass().getSimpleName() + ":" + String.valueOf(t.getMessage());
+                String key = "x|" + msg;
+                if (!key.equals(lastImeJudgeKey)) {
+                    lastImeJudgeKey = key;
+                    try {
+                        Logx.INSTANCE.add("[输入法] 判断异常 " + msg);
+                    } catch (Throwable ignored) {}
+                    try {
+                        Logx.INSTANCE.add("[输入法] id= 谷歌键盘=否 原因=判断异常");
+                    } catch (Throwable ignored) {}
+                }
+                return false;
+            }
+        }
+
         @JavascriptInterface
         public String insetTop() {
             try {
@@ -2797,6 +2991,56 @@ public class ChatActivity extends Activity {
                 return String.format(java.util.Locale.US, "%.1f", topInset / d);
             } catch (Throwable t) {
                 return "0.0";
+            }
+        }
+
+        /** 存储下载 / 本地播放 API 版本；页面用它判断是否启用新接口 */
+        @JavascriptInterface
+        public int storageApiVersion() {
+            return 1;
+        }
+
+        @JavascriptInterface
+        public String saveUrl(String key, String url, String fileName, String mime) {
+            try {
+                if (!bridgeChatHostOk()) return "{\"ok\":false,\"err\":\"origin\"}";
+                if (localMedia == null) return "{\"ok\":false,\"err\":\"err\"}";
+                final LocalMedia.Emitter em = new LocalMedia.Emitter() {
+                    @Override public void emit(final String json) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    runJs("window.hostDlEvent&&hostDlEvent(" + JSONObject.quote(json) + ")");
+                                } catch (Throwable ignored) {}
+                            }
+                        });
+                    }
+                };
+                return localMedia.saveUrl(key, url, fileName, mime, chatHost, em);
+            } catch (Throwable t) {
+                return "{\"ok\":false,\"err\":\"err\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openFile(String key) {
+            try {
+                if (!bridgeChatHostOk()) return false;
+                if (localMedia == null) return false;
+                return localMedia.openFile(key);
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String localInfo(String key) {
+            try {
+                if (!bridgeChatHostOk()) return "{\"have\":false}";
+                if (localMedia == null) return "{\"have\":false}";
+                return localMedia.localInfo(key);
+            } catch (Throwable t) {
+                return "{\"have\":false}";
             }
         }
 

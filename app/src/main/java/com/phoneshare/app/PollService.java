@@ -749,6 +749,7 @@ public class PollService extends Service {
 
     private void handleMessages(JSONArray arr, long after, String me, JSONObject cfg,
                                 SharedPreferences st) {
+        long floor = Math.max(after, Notifier.notifiedSeq(this));
         long maxSeq = after;
         Map<Integer, Integer> add = new LinkedHashMap<Integer, Integer>();
         Map<Integer, String> lastText = new HashMap<Integer, String>();
@@ -760,7 +761,7 @@ public class PollService extends Service {
             if (m == null) continue;
             long seq = m.optLong("seq", 0);
             if (seq > maxSeq) maxSeq = seq;
-            if (seq <= after || m.optInt("del", 0) == 1) continue;
+            if (seq <= floor || m.optInt("del", 0) == 1) continue;
             String user = m.optString("user", "");
             if (user.equals(me)) continue;
             int room = m.optInt("room", 1);

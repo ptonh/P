@@ -310,11 +310,11 @@ class RtcSession(
                 }
                 override fun onCameraClosed() { markLost("onCameraClosed", null) }
             }
-            val cap = en.createCapturer(name, events)
-            if (cap == null) {
-                Logx.add("摄像头打开失败（创建采集器为空），改为只有语音")
-                return
-            }
+            // 带倍率的采集器（Camera2 CONTROL_ZOOM_RATIO）：控制端可以远程调倍率（手机上没人时用）；
+            // 摄像头丢失 / 恢复仍通过 events 通知，下面的自动重试逻辑不变
+            val zc = ZoomCameraCapturer(ctx.applicationContext, en.isFrontFacing(name), true)
+            zc.events = events
+            val cap: VideoCapturer = zc
             val h = SurfaceTextureHelper.create("CamCap", eglBase.eglBaseContext)
             helper = h
             val src = f.createVideoSource(false)
@@ -536,6 +536,16 @@ class RtcSession(
         }
     }
 
+    private fun fmtZoom(v: Float): String = String.format(java.util.Locale.US, "%.2f", v)
+
+    /** zc:最小,最大,当前；没有倍率能力（范围只有 1x）时返回 null，网页就不显示“对方倍率” */
+    private fun zoomMsg(): String? {
+        val z = capturer as? ZoomCameraCapturer ?: return null
+        val r = z.zoomRange()
+        if (r.second <= r.first + 0.001f) return null
+        return "zc:" + fmtZoom(r.first) + "," + fmtZoom(r.second) + "," + fmtZoom(z.currentZoom())
+    }
+
     private fun sendDc(dc: DataChannel?, msg: String) {
         try {
             if (dc != null && dc.state() == DataChannel.State.OPEN) {
@@ -712,6 +722,7 @@ class RtcSession(
                         Logx.add("控制通道已打开")
                         // 告诉网页“有画面”，网页才会正常显示；语音（或摄像头没开起来）发 cam:0，网页显示“对方没开摄像头”
                         sendDc(ch, if (callMode == MODE_SCREEN || track != null) "cam:1" else "cam:0")
+                        if (callMode == MODE_VIDEO && track != null) zoomMsg()?.let { sendDc(ch, it) } // 告诉网页倍率范围，网页才会出现“对方倍率”
                         if (callMode == MODE_SCREEN) sendScr()
                     }
                 }
@@ -723,6 +734,19 @@ class RtcSession(
                     st.lastRx = System.currentTimeMillis()
                     if (msg == "bye") st.peerBye = true
                     if (msg == "away") st.peerAway = true
+                    if (callMode == MODE_VIDEO && msg.startsWith("zr:")) { // 网页请求改倍率
+                        val v = msg.substring(3).toFloatOrNull()
+                        val z = capturer as? ZoomCameraCapturer
+                        if (v != null && z != null && camCaptureOn) {
+                            try {
+                                z.setZoom(v)
+                                Logx.add("远程调倍率: " + fmtZoom(v) + "x")
+                            } catch (e: Throwable) {
+                                Logx.add("远程调倍率失败: " + e.message)
+                            }
+                            zoomMsg()?.let { sendDc(ch, it) }
+                        }
+                    }
                     if (callMode == MODE_SCREEN && msg.startsWith("rc:")) {
                         try { ControlHandler.init(ctx.applicationContext) } catch (_: Throwable) {}
                         ControlHandler.onMessage(msg) { r -> sendDc(ch, r) }

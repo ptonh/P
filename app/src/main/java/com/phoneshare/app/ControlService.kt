@@ -281,7 +281,7 @@ class ControlService : AccessibilityService() {
                 sb.append("\n窗口 pkg=? type=").append(typ).append(" root=null（不可读）")
             } else {
                 val pkg = root.packageName?.toString() ?: "?"
-                if (pkg == packageName) {
+                if (pkg == "com.phoneshare.app") {
                     sb.append("\n窗口 pkg=").append(pkg).append(" type=").append(typ).append(" （跳过）")
                     try { root.recycle() } catch (_: Throwable) {}
                     try { w.recycle() } catch (_: Throwable) {}

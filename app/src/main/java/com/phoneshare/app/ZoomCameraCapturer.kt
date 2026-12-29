@@ -18,6 +18,7 @@ import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
+import org.webrtc.CameraVideoCapturer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,8 +33,12 @@ import kotlin.math.roundToInt
 class ZoomCameraCapturer(
     private val appCtx: Context,
     private var facingFront: Boolean,
-    /** true = 旧流程（直接要求 w×h 的竖向缓冲，NativeShare 一直这样用）；false = 标准流程（查摄像头支持的尺寸 + 帧旋转，不拉伸） */
-    private val legacy: Boolean = true
+    /**
+     * true = 传进来的宽高当作“横向 16:9”（和库自带采集器的用法一样），采集器自己按传感器方向换成实际输出尺寸，
+     * 并按手机当前放置方向给每一帧加旋转标签（0/90/180/270），对方自己转正；转屏不需要重开摄像头。
+     * false（默认）= 宽高原样使用、不加标签（LocalCam 用，它自己按手机方向选尺寸）。
+     */
+    private val autoRotate: Boolean = false
 ) : VideoCapturer {
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -46,8 +51,6 @@ class ZoomCameraCapturer(
     @Volatile private var previewBuilder: CaptureRequest.Builder? = null
     @Volatile private var cameraId: String? = null
     @Volatile private var chars: CameraCharacteristics? = null
-    @Volatile private var rotBase = 0      // 按传感器方向和屏幕方向算出的帧旋转
-    @Volatile private var rotOffset = 0    // 运行中发现方向不对时叠加的修正（90 的倍数）
     private var width = 720
     private var height = 1280
     private var fps = 30
@@ -57,6 +60,13 @@ class ZoomCameraCapturer(
     private var curZoom = 1f
     @Volatile private var sensorRect: Rect? = null
     @Volatile private var disposed = false
+
+    /** 可选：摄像头丢失 / 出第一帧时通知（RtcSession 的“摄像头丢失自动重试”用）；LocalCam、NativeShare 不设置 */
+    @Volatile var events: CameraVideoCapturer.CameraEventsHandler? = null
+    @Volatile private var firstFramePending = true
+    @Volatile private var rotTag = 0
+    private var rotCheckAt = 0L
+    private var lastLoggedTag = -1
 
     fun zoomRange(): Pair<Float, Float> = Pair(minZoom, maxZoom)
     fun currentZoom(): Float = curZoom
@@ -85,7 +95,6 @@ class ZoomCameraCapturer(
                 val f = fps
                 internalStop()
                 facingFront = front
-                rotOffset = 0   // 前后置的方向修正各自重新判断
                 if (was) {
                     try {
                         openAndStart(w, h, f)
@@ -198,26 +207,32 @@ class ZoomCameraCapturer(
         computeZoomRange()
         var tw = w
         var th = h
-        if (!legacy) {
-            // 标准流程（和 WebRTC 自带的 Camera2Session 一致）：缓冲用摄像头真正支持的尺寸，方向用帧旋转标记，
-            // 最后要几比几由 VideoSource 裁剪，不拉伸。
-            val sz = chooseStreamSize(w, h)
-            if (sz != null) { tw = sz.first; th = sz.second }
-            val rot = frameRotationDegrees()
-            rotBase = rot
-            try { helper.setFrameRotation((rot + rotOffset) % 360) } catch (_: Throwable) {}
-            logCaptureDiag(w, h, tw, th, (rot + rotOffset) % 360)
-        } else {
-            try { helper.setFrameRotation(0) } catch (_: Throwable) {}
-            Logx.add("[取景] 旧模式：直接要求 ${w}x${h}")
+        if (autoRotate) {
+            val sensorOri = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            // 手机的传感器多是转了 90° 装的：系统给的画面已经按“手机自然方向（竖）”转正，所以输出尺寸要用竖向，否则画面会被压扁
+            if (sensorOri % 180 == 90 && w > h) { tw = h; th = w }
+            Logx.add("[采集] 传感器方向=$sensorOri 请求=${w}x$h 输出尺寸=${tw}x$th")
         }
         helper.setTextureSize(tw, th)
+        firstFramePending = true
         helper.startListening(object : VideoSink {
             override fun onFrame(frame: VideoFrame?) {
                 if (frame == null) return
                 try {
-                    obs.onFrameCaptured(frame)
+                    val rot = if (autoRotate) currentRotTag() else 0
+                    if (rot == 0) {
+                        obs.onFrameCaptured(frame)
+                    } else {
+                        val buf = frame.buffer
+                        buf.retain()
+                        val f = VideoFrame(buf, rot, frame.timestampNs)
+                        try { obs.onFrameCaptured(f) } finally { f.release() }
+                    }
                 } catch (_: Throwable) {}
+                if (firstFramePending) {
+                    firstFramePending = false
+                    try { events?.onFirstFrameAvailable() } catch (_: Throwable) {}
+                }
             }
         })
         obs.onCapturerStarted(true)
@@ -264,11 +279,13 @@ class ZoomCameraCapturer(
                 if (camera === device) camera = null
                 running.set(false)
                 try { obs.onCapturerStopped() } catch (_: Throwable) {}
+                try { events?.onCameraDisconnected() } catch (_: Throwable) {}
             }
             override fun onError(device: CameraDevice, error: Int) {
                 try { device.close() } catch (_: Throwable) {}
                 openErr = IllegalStateException("cam err $error")
                 latch.countDown()
+                try { events?.onCameraError("cam err $error") } catch (_: Throwable) {}
             }
         }, cbH)
         val ok = latch.await(5, TimeUnit.SECONDS)
@@ -283,68 +300,6 @@ class ZoomCameraCapturer(
         if (!running.get()) throw IllegalStateException("not running")
         Logx.add("[摄像头原生] 开始 facing=${if (facingFront) "front" else "back"} 分辨率=${w}x${h} fps=$fr")
         Logx.add("[摄像头原生] 倍率范围 min=$minZoom max=$maxZoom")
-    }
-
-    /** 在摄像头支持的输出尺寸里挑和目标比例最接近的；其中优先挑不小于目标的最小一个，没有就取最大的。返回横向尺寸。 */
-    /** 运行中发现画面方向和屏幕不一致（比如横着的画面被当成竖着）时，叠加 90° 修正，立即对后面的帧生效。 */
-    fun addRotationOffset(deg: Int) {
-        rotOffset = (rotOffset + deg) % 360
-        try { surfaceHelper?.setFrameRotation((rotBase + rotOffset) % 360) } catch (_: Throwable) {}
-        Logx.add("[取景] 方向修正：基础旋转${rotBase}° + 修正${rotOffset}° = ${(rotBase + rotOffset) % 360}°")
-    }
-
-    private fun chooseStreamSize(w: Int, h: Int): Pair<Int, Int>? {
-        return try {
-            val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
-            val sizes = map.getOutputSizes(android.graphics.SurfaceTexture::class.java) ?: return null
-            if (sizes.isEmpty()) return null
-            val lw = max(w, h)
-            val lh = min(w, h)
-            val target = lw.toDouble() / lh
-            var bestDiff = Double.MAX_VALUE
-            for (sz in sizes) {
-                val d = Math.abs(sz.width.toDouble() / sz.height - target)
-                if (d < bestDiff) bestDiff = d
-            }
-            val near = sizes.filter { Math.abs(it.width.toDouble() / it.height - target) <= bestDiff + 0.02 }
-            val enough = near.filter { it.width >= lw && it.height >= lh }
-            val pick = (if (enough.isNotEmpty()) enough.minByOrNull { it.width.toLong() * it.height }
-                        else near.maxByOrNull { it.width.toLong() * it.height }) ?: return null
-            Pair(pick.width, pick.height)
-        } catch (_: Throwable) { null }
-    }
-
-    /** 和 WebRTC Camera2Session.getFrameOrientation 一样：(传感器方向 + 屏幕旋转，后置取反) % 360 */
-    private fun frameRotationDegrees(): Int {
-        val sensor = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-        var dev = 0
-        try {
-            @Suppress("DEPRECATION")
-            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager
-            @Suppress("DEPRECATION")
-            dev = when (wm.defaultDisplay.rotation) {
-                Surface.ROTATION_90 -> 90
-                Surface.ROTATION_180 -> 180
-                Surface.ROTATION_270 -> 270
-                else -> 0
-            }
-        } catch (_: Throwable) {}
-        if (!facingFront) dev = 360 - dev
-        return (sensor + dev) % 360
-    }
-
-    private fun logCaptureDiag(reqW: Int, reqH: Int, tw: Int, th: Int, rot: Int) {
-        try {
-            val sr = sensorRect
-            val sensor = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION)
-            val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val all = map?.getOutputSizes(android.graphics.SurfaceTexture::class.java)
-            val wide = all?.filter { Math.abs(it.width.toDouble() / it.height - 16.0 / 9) < 0.03 }?.take(5)?.joinToString(",") { "${it.width}x${it.height}" }
-            val four = all?.filter { Math.abs(it.width.toDouble() / it.height - 4.0 / 3) < 0.03 }?.take(4)?.joinToString(",") { "${it.width}x${it.height}" }
-            Logx.add("[取景] 标准模式 请求${reqW}x${reqH} → 摄像头输出${tw}x${th}，" +
-                (if (facingFront) "前置" else "后置") + " 传感器方向${sensor}° 帧旋转${rot}° 传感器阵列${sr?.width()}x${sr?.height()}")
-            Logx.add("[取景] 支持尺寸共${all?.size ?: 0}种；16:9 有 ${wide ?: "无"}；4:3 有 ${four ?: "无"}")
-        } catch (_: Throwable) {}
     }
 
     private fun internalStop() {
@@ -368,6 +323,32 @@ class ZoomCameraCapturer(
             if (c.get(CameraCharacteristics.LENS_FACING) == want) return id
         }
         return cm.cameraIdList.firstOrNull()
+    }
+
+    /** 手机当前放置方向对应的帧旋转标签：后置 = 360 - 屏幕旋转，前置 = 屏幕旋转（和库自带采集器同一规则，扣掉传感器那一份） */
+    @Suppress("DEPRECATION")
+    private fun currentRotTag(): Int {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - rotCheckAt < 250) return rotTag
+        rotCheckAt = now
+        val dev = try {
+            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager
+            when (wm.defaultDisplay.rotation) {
+                Surface.ROTATION_90 -> 90
+                Surface.ROTATION_180 -> 180
+                Surface.ROTATION_270 -> 270
+                else -> 0
+            }
+        } catch (_: Throwable) {
+            0
+        }
+        val tag = if (facingFront) dev else (360 - dev) % 360
+        rotTag = tag
+        if (tag != lastLoggedTag) {
+            lastLoggedTag = tag
+            Logx.add("[采集] 屏幕旋转=$dev 前置=$facingFront 帧旋转标签=$tag")
+        }
+        return tag
     }
 
     private fun computeZoomRange() {

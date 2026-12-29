@@ -8,11 +8,11 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.phoneshare.ncall"
+        applicationId = "com.phoneshare.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 98
-        versionName = "45_66"
+        versionCode = 100
+        versionName = "45_68"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }

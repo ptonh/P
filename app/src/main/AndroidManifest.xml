@@ -6,7 +6,6 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -29,7 +28,7 @@
         android:allowBackup="false"
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher_round"
+        android:roundIcon="@mipmap/ic_launcher"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true">
 
@@ -40,6 +39,17 @@
             android:launchMode="singleTask"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|fontScale|density|locale|layoutDirection|colorMode|navigation"
             android:windowSoftInputMode="adjustResize">
+        </activity>
+
+        <!-- 桌面入口：四套图标与名字，同一时间只启用一个（见 IconSwitcher） -->
+        <activity-alias
+            android:name=".IconSiyu"
+            android:targetActivity=".ChatActivity"
+            android:label="@string/app_name"
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher"
+            android:enabled="true"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -47,7 +57,58 @@
             <meta-data
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
-        </activity>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconChunlian"
+            android:targetActivity=".ChatActivity"
+            android:label="@string/icon_chunlian"
+            android:icon="@mipmap/ic_chunlian"
+            android:roundIcon="@mipmap/ic_chunlian"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconQingchuan"
+            android:targetActivity=".ChatActivity"
+            android:label="@string/icon_qingchuan"
+            android:icon="@mipmap/ic_qingchuan"
+            android:roundIcon="@mipmap/ic_qingchuan"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity-alias>
+
+        <activity-alias
+            android:name=".IconLianzhi"
+            android:targetActivity=".ChatActivity"
+            android:label="@string/icon_lianzhi"
+            android:icon="@mipmap/ic_lianzhi"
+            android:roundIcon="@mipmap/ic_lianzhi"
+            android:enabled="false"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity-alias>
 
         <activity
             android:name=".SettingsShortcutActivity"
@@ -110,11 +171,6 @@
             android:name=".ShareService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection|microphone|camera" />
-
-        <service
-            android:name=".CallService"
-            android:exported="false"
-            android:foregroundServiceType="microphone|camera" />
 
         <service
             android:name=".ControlService"

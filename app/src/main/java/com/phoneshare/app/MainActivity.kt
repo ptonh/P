@@ -136,7 +136,6 @@ class MainActivity : Activity() {
         cm.setPrimaryClip(ClipData.newPlainText("log", sb.toString()))
         Toast.makeText(this, "日志已复制", Toast.LENGTH_SHORT).show()
     }
-
     private fun exportLog() {
         if (!CrashLog.share(this)) {
             Toast.makeText(this, "没有可导出的日志", Toast.LENGTH_SHORT).show()
