@@ -11,8 +11,8 @@ android {
         applicationId = "com.phoneshare.ncall"
         minSdk = 26
         targetSdk = 34
-        versionCode = 97
-        versionName = "45_65"
+        versionCode = 98
+        versionName = "45_66"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }

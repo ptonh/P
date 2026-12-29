@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Outline
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -115,6 +116,8 @@ object NativeCall {
     @Volatile private var rawBufW = 0
     @Volatile private var rawBufH = 0
     @Volatile private var rawRot = 0
+    @Volatile private var bakeOk = true
+    private var bakeMethod: java.lang.reflect.Method? = null
     @Volatile private var diagDone = false
     private var lastCamRetryAt = 0L
     private var camRetryFails = 0
@@ -462,7 +465,16 @@ object NativeCall {
                     if (!expectStop) markCamLost("stopped")
                 }
                 override fun onFrameCaptured(frame: VideoFrame?) {
-                    inner.onFrameCaptured(frame)
+                    var baked: VideoFrame? = null
+                    if (frame != null && !c.legacyCap && bakeOk && frame.rotation != 0) {
+                        baked = try { bakeRotation(frame) } catch (_: Throwable) { null }
+                        if (baked == null) {
+                            bakeOk = false
+                            log("无法在 GPU 上旋转画面，改回用旋转标记（对方要支持 CVO 才会立着显示）")
+                        }
+                    }
+                    inner.onFrameCaptured(baked ?: frame)
+                    baked?.release()
                     if (frame != null) {
                         // 屏幕是竖的但帧是横的（或反过来）：多半是旋转标记没生效，连续几帧都这样就自动加 90° 修正
                         if (!c.legacyCap && capW > 0 && capH > 0 && !expectStop) {
@@ -553,6 +565,37 @@ object NativeCall {
         } catch (e: Throwable) {
             log("发送诊断失败: " + e.message)
         }
+    }
+
+    /**
+     * 把旋转"烤"进纹理的变换矩阵里（和 WebRTC Camera2Session 做的一样）：送给编码器的帧已经是立着的、旋转标记为 0。
+     * 好处：不依赖对方是否支持 CVO（旋转标记），也不用 CPU 逐帧旋转（省电、不烫）。
+     * TextureBufferImpl.applyTransformMatrix 不一定是公开方法，所以用反射；找不到就返回 null，调用方退回标记方式。
+     */
+    private fun bakeRotation(frame: VideoFrame): VideoFrame? {
+        val buf = frame.buffer as? VideoFrame.TextureBuffer ?: return null
+        val rot = frame.rotation
+        if (rot == 0) return null
+        var m = bakeMethod
+        if (m == null) {
+            var cls: Class<*>? = buf.javaClass
+            while (cls != null && m == null) {
+                m = cls.declaredMethods.firstOrNull { it.name == "applyTransformMatrix" && it.parameterTypes.size == 3 }
+                cls = cls.superclass
+            }
+            if (m == null) return null
+            m.isAccessible = true
+            bakeMethod = m
+        }
+        val mat = Matrix()
+        mat.preTranslate(0.5f, 0.5f)
+        mat.preRotate(rot.toFloat())
+        mat.preTranslate(-0.5f, -0.5f)
+        val swap = rot % 180 != 0
+        val nw = if (swap) buf.height else buf.width
+        val nh = if (swap) buf.width else buf.height
+        val nb = m!!.invoke(buf, mat, nw, nh) as? VideoFrame.Buffer ?: return null
+        return VideoFrame(nb, 0, frame.timestampNs)
     }
 
     private fun onCamStarted() {
