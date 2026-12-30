@@ -312,7 +312,7 @@ class RtcSession(
             }
             // 带倍率的采集器（Camera2 CONTROL_ZOOM_RATIO）：控制端可以远程调倍率（手机上没人时用）；
             // 摄像头丢失 / 恢复仍通过 events 通知，下面的自动重试逻辑不变
-            val zc = ZoomCameraCapturer(ctx.applicationContext, en.isFrontFacing(name), true)
+            val zc = ZoomCameraCapturer(ctx.applicationContext, en.isFrontFacing(name))
             zc.events = events
             val cap: VideoCapturer = zc
             val h = SurfaceTextureHelper.create("CamCap", eglBase.eglBaseContext)

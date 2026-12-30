@@ -28,12 +28,12 @@ class CamDiag(private val ctx: Context) : SensorEventListener {
     private var countFrom = 0L
     private var count = 0
 
-    fun open(cm: CameraManager, id: String, c: CameraCharacteristics?, front: Boolean, autoRotate: Boolean,
+    fun open(cm: CameraManager, id: String, c: CameraCharacteristics?, front: Boolean, path: String,
              reqW: Int, reqH: Int, outW: Int, outH: Int, fps: Int, handler: Handler?) {
         try {
             val ver = try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName } catch (_: Throwable) { "?" }
             Logx.add("[诊断] 版本=$ver 机型=${Build.MANUFACTURER} ${Build.MODEL} SDK=${Build.VERSION.SDK_INT}")
-            Logx.add("[诊断] 路径=${if (autoRotate) "远程视频(autoRotate)" else "本机摄像头LocalCam"} 前置=$front 选用id=$id 全部=" +
+            Logx.add("[诊断] 路径=$path 前置=$front 选用id=$id 全部=" +
                 cm.cameraIdList.joinToString { i -> "$i:朝向${cm.getCameraCharacteristics(i).get(CameraCharacteristics.LENS_FACING)}" })
             val sizes = c?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?.getOutputSizes(SurfaceTexture::class.java)

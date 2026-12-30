@@ -41,6 +41,9 @@ object LocalCam {
         var w = 0
         var h = 0
         var fps = 30
+        var capFps = 30
+        var reqLong = 0
+        var reqShort = 0
         var maxBps = 8_000_000
     }
 
@@ -101,13 +104,12 @@ object LocalCam {
                 override fun onFrameCaptured(frame: VideoFrame) { real.onFrameCaptured(frame) }
             }
 
-            // 采集尺寸：竖屏时短边 = shortSide（和 NativeShare 摄像头一致）；之后转屏靠帧自带的旋转信息
-            val dm = ctx.resources.displayMetrics
-            val portrait = dm.heightPixels >= dm.widthPixels
+            // 一律按横向 16:9 请求；方向由采集器按重力贴在帧上
             val long = (shortSide * 16 / 9).let { it - it % 2 }
-            s.w = if (portrait) shortSide else long
-            s.h = if (portrait) long else shortSide
-            Logx.add("[诊断] LocalCam 开启: shortSide=$shortSide 屏幕=${dm.widthPixels}x${dm.heightPixels} 判为竖屏=$portrait 采集=${s.w}x${s.h} fps=${s.fps} facing=${s.facing} zoom=$zoomV")
+            s.reqLong = long
+            s.reqShort = shortSide
+            s.capFps = s.fps.coerceIn(15, 60)
+            Logx.add("[诊断] LocalCam 开启: 请求=${long}x$shortSide fps=${s.fps} facing=${s.facing} zoom=$zoomV")
 
             // 页面刚停掉网页摄像头，系统释放摄像头可能慢一点：占用时重试几次
             var zc: ZoomCameraCapturer? = null
@@ -117,7 +119,7 @@ object LocalCam {
                 val c = ZoomCameraCapturer(ctx, s.facing == "front")
                 try {
                     c.initialize(helper, ctx, obs)
-                    c.startCapture(s.w, s.h, s.fps)
+                    c.startCapture(s.reqLong, s.reqShort, s.fps)
                     zc = c
                     break
                 } catch (e: Throwable) {
@@ -131,6 +133,11 @@ object LocalCam {
             if (zc == null) throw (lastErr ?: IllegalStateException("摄像头打不开"))
             s.zc = zc
             if (s.closed) return
+            // 回报给网页的是“转正后”的宽高
+            val size = zc.outputSize()
+            val sideways = zc.rotationTag() % 180 == 90
+            s.w = if (sideways) size.second else size.first
+            s.h = if (sideways) size.first else size.second
             try { src.adaptOutputFormat(s.w, s.h, s.fps) } catch (_: Throwable) {}
             if (zoomV > 0f && Math.abs(zoomV - 1f) > 0.001f) zc.setZoom(zoomV)
 
@@ -315,8 +322,13 @@ object LocalCam {
     fun setFps(sid: String, fps: Int): String {
         val s = cur ?: return "err:none"
         if (s.sid != sid || s.closed) return "err:sid"
-        s.fps = fps.coerceIn(5, 60)
-        Logx.add("[诊断] LocalCam 改帧率 要求=$fps 生效=${s.fps}（只改送出帧率，不重开摄像头）")
+        val want = fps.coerceIn(5, 60)
+        if (want > s.capFps) {
+            Logx.add("[本机摄像头] 拒绝改帧率：要求 $want 超过采集帧率 ${s.capFps}")
+            return "err:fps_over_capture_${s.capFps}"
+        }
+        s.fps = want
+        Logx.add("[诊断] LocalCam 改帧率 要求=$fps 生效=${s.fps} 采集帧率=${s.capFps}")
         try { s.source?.adaptOutputFormat(s.w, s.h, s.fps) } catch (_: Throwable) {}
         try {
             val sender = s.pc?.senders?.firstOrNull()

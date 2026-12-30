@@ -3,6 +3,11 @@ package com.phoneshare.app
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -13,6 +18,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Range
 import android.view.Surface
+import org.webrtc.CamTransform
 import org.webrtc.CapturerObserver
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
@@ -22,6 +28,8 @@ import org.webrtc.CameraVideoCapturer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -32,13 +40,11 @@ import kotlin.math.roundToInt
  */
 class ZoomCameraCapturer(
     private val appCtx: Context,
-    private var facingFront: Boolean,
+    private var facingFront: Boolean
     /**
-     * true = 传进来的宽高当作“横向 16:9”（和库自带采集器的用法一样），采集器自己按传感器方向换成实际输出尺寸，
-     * 并按手机当前放置方向给每一帧加旋转标签（0/90/180/270），对方自己转正；转屏不需要重开摄像头。
-     * false（默认）= 宽高原样使用、不加标签（LocalCam 用，它自己按手机方向选尺寸）。
+     * 传进来的宽高当作“横向 16:9”。采集器按摄像头支持的横向尺寸采，抵消安卓的预旋转（前置同时抵消镜像），
+     * 再按重力方向给每帧贴旋转角度（0/90/180/270）。屏幕锁定时对方看到的也是正的；转手机不用重开摄像头。
      */
-    private val autoRotate: Boolean = false
 ) : VideoCapturer {
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
@@ -64,14 +70,35 @@ class ZoomCameraCapturer(
     /** 可选：摄像头丢失 / 出第一帧时通知（RtcSession 的“摄像头丢失自动重试”用）；LocalCam、NativeShare 不设置 */
     @Volatile var events: CameraVideoCapturer.CameraEventsHandler? = null
     @Volatile private var firstFramePending = true
-    @Volatile private var rotTag = 0
-    private var rotCheckAt = 0L
-    private var lastLoggedTag = -1
+    /** 手机方向，含义同 Display.rotation 的角度值，但来自重力传感器 */
+    @Volatile private var deviceDeg = 0
+    @Volatile private var sensorOri = 90
+    private var outW = 1280
+    private var outH = 720
+    private var gravityManager: SensorManager? = null
+    private val gravityListener = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            val x = e.values[0]
+            val y = e.values[1]
+            val z = e.values[2]
+            // 平放分不出朝向：保持上一次
+            if (abs(z) > 8.5f || x * x + y * y < 16f) return
+            val tilt = (Math.toDegrees(atan2(-x, y).toDouble()) + 360) % 360
+            val d = (360 - tilt) % 360
+            val diff = abs((d - deviceDeg + 540) % 360 - 180)
+            // 超过 55 度才换档，避免在 45 度附近来回跳
+            if (diff > 55) deviceDeg = ((d / 90).roundToInt() % 4) * 90
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
     private val diag = CamDiag(appCtx)
 
     fun zoomRange(): Pair<Float, Float> = Pair(minZoom, maxZoom)
     fun currentZoom(): Float = curZoom
     fun isFront(): Boolean = facingFront
+    fun outputSize(): Pair<Int, Int> = Pair(outW, outH)
+    fun rotationTag(): Int = (sensorOri + if (facingFront) deviceDeg else 360 - deviceDeg) % 360
+
 
     fun setZoom(ratio: Float): Float {
         val r = max(minZoom, min(maxZoom, ratio))
@@ -207,32 +234,38 @@ class ZoomCameraCapturer(
         chars = cm.getCameraCharacteristics(id)
         sensorRect = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         computeZoomRange()
-        var tw = w
-        var th = h
-        if (autoRotate) {
-            val sensorOri = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-            // 手机的传感器多是转了 90° 装的：系统给的画面已经按“手机自然方向（竖）”转正，所以输出尺寸要用竖向，否则画面会被压扁
-            if (sensorOri % 180 == 90 && w > h) { tw = h; th = w }
-            Logx.add("[采集] 传感器方向=$sensorOri 请求=${w}x$h 输出尺寸=${tw}x$th")
-        }
+        sensorOri = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val size = pickSize(max(w, h), min(w, h))
+        val tw = size.first
+        val th = size.second
+        outW = tw
+        outH = th
         helper.setTextureSize(tw, th)
-        diag.open(cm, id, chars, facingFront, autoRotate, w, h, tw, th, fr, callbackHandler)
+        startGravity()
+        Logx.add("[采集] 传感器方向=$sensorOri 请求=${w}x$h 实际采集=${tw}x$th 初始手机方向=$deviceDeg")
+        diag.open(cm, id, chars, facingFront, "原生", w, h, tw, th, fr, callbackHandler)
         firstFramePending = true
         helper.startListening(object : VideoSink {
             override fun onFrame(frame: VideoFrame?) {
                 if (frame == null) return
                 try {
-                    val rot = if (autoRotate) currentRotTag() else 0
-                    diag.frame(frame, if (rot == 0) frame.rotation else rot)
-                    if (rot == 0) {
+                    val tag = rotationTag()
+                    val raw = CamTransform.raw(frame.buffer, facingFront, -sensorOri)
+                    if (raw == null) {
+                        diag.frame(frame, frame.rotation)
                         obs.onFrameCaptured(frame)
                     } else {
-                        val buf = frame.buffer
-                        buf.retain()
-                        val f = VideoFrame(buf, rot, frame.timestampNs)
-                        try { obs.onFrameCaptured(f) } finally { f.release() }
+                        val f = VideoFrame(raw, tag, frame.timestampNs)
+                        try {
+                            diag.frame(f, tag)
+                            obs.onFrameCaptured(f)
+                        } finally {
+                            f.release()
+                        }
                     }
-                } catch (_: Throwable) {}
+                } catch (e: Throwable) {
+                    if (firstFramePending) Logx.add("[摄像头原生] 帧处理失败 ${e.javaClass.simpleName}: ${e.message}")
+                }
                 if (firstFramePending) {
                     firstFramePending = false
                     try { events?.onFirstFrameAvailable() } catch (_: Throwable) {}
@@ -255,6 +288,7 @@ class ZoomCameraCapturer(
                         val best = ranges?.firstOrNull { it.upper >= fr } ?: ranges?.lastOrNull()
                         if (best != null) builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, best)
                     } catch (_: Throwable) {}
+                    applyFocusAndStabilization(builder)
                     previewBuilder = builder
                     applyZoomToBuilder(builder)
                     device.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
@@ -309,6 +343,8 @@ class ZoomCameraCapturer(
     private fun internalStop() {
         running.set(false)
         diag.close()
+        try { gravityManager?.unregisterListener(gravityListener) } catch (_: Throwable) {}
+        gravityManager = null
         try { session?.close() } catch (_: Throwable) {}
         session = null
         previewBuilder = null
@@ -330,30 +366,57 @@ class ZoomCameraCapturer(
         return cm.cameraIdList.firstOrNull()
     }
 
-    /** 手机当前放置方向对应的帧旋转标签：后置 = 360 - 屏幕旋转，前置 = 屏幕旋转（和库自带采集器同一规则，扣掉传感器那一份） */
+    /** 摄像头支持列表里取请求尺寸；没有就取不超过它的最大 16:9 */
+    private fun pickSize(long: Int, short: Int): Pair<Int, Int> {
+        val sizes = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(SurfaceTexture::class.java) ?: return Pair(long, short)
+        if (sizes.any { it.width == long && it.height == short }) return Pair(long, short)
+        val wide = sizes.filter { it.width * 9 == it.height * 16 }
+        val pick = wide.filter { it.width <= long }.maxByOrNull { it.width }
+            ?: wide.minByOrNull { it.width }
+            ?: sizes.minByOrNull { abs(it.width - long) + abs(it.height - short) }
+        return if (pick != null) Pair(pick.width, pick.height) else Pair(long, short)
+    }
+
+    /** 先用屏幕旋转做初值，之后跟重力走 */
     @Suppress("DEPRECATION")
-    private fun currentRotTag(): Int {
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - rotCheckAt < 250) return rotTag
-        rotCheckAt = now
-        val dev = try {
+    private fun startGravity() {
+        try {
             val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager
-            when (wm.defaultDisplay.rotation) {
-                Surface.ROTATION_90 -> 90
-                Surface.ROTATION_180 -> 180
-                Surface.ROTATION_270 -> 270
-                else -> 0
+            deviceDeg = wm.defaultDisplay.rotation * 90
+        } catch (_: Throwable) {}
+        try {
+            val m = appCtx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+            val sensor = m.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+            m.registerListener(gravityListener, sensor, SensorManager.SENSOR_DELAY_NORMAL, callbackHandler)
+            gravityManager = m
+        } catch (_: Throwable) {}
+    }
+
+    /** 和库自带采集器一致：支持时连续视频对焦；有光学防抖就开，否则用电子防抖 */
+    private fun applyFocusAndStabilization(b: CaptureRequest.Builder) {
+        var af = "不支持"
+        var stab = "不支持"
+        try {
+            val modes = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            if (modes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true) {
+                b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                af = "连续视频"
             }
-        } catch (_: Throwable) {
-            0
-        }
-        val tag = if (facingFront) dev else (360 - dev) % 360
-        rotTag = tag
-        if (tag != lastLoggedTag) {
-            lastLoggedTag = tag
-            Logx.add("[采集] 屏幕旋转=$dev 前置=$facingFront 帧旋转标签=$tag")
-        }
-        return tag
+        } catch (_: Throwable) {}
+        try {
+            val ois = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            val eis = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            if (ois?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true) {
+                b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                stab = "光学"
+            } else if (eis?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true) {
+                b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+                stab = "电子"
+            }
+        } catch (_: Throwable) {}
+        Logx.add("[摄像头原生] 对焦=$af 防抖=$stab")
     }
 
     private fun computeZoomRange() {
