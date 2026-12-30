@@ -67,6 +67,7 @@ class ZoomCameraCapturer(
     @Volatile private var rotTag = 0
     private var rotCheckAt = 0L
     private var lastLoggedTag = -1
+    private val diag = CamDiag(appCtx)
 
     fun zoomRange(): Pair<Float, Float> = Pair(minZoom, maxZoom)
     fun currentZoom(): Float = curZoom
@@ -75,6 +76,7 @@ class ZoomCameraCapturer(
     fun setZoom(ratio: Float): Float {
         val r = max(minZoom, min(maxZoom, ratio))
         curZoom = r
+        Logx.add("[诊断] 设置倍率 要求=$ratio 实际=$r 范围=$minZoom-$maxZoom")
         cameraHandler?.post {
             try { applyZoomLocked() } catch (_: Throwable) {}
         }
@@ -214,12 +216,14 @@ class ZoomCameraCapturer(
             Logx.add("[采集] 传感器方向=$sensorOri 请求=${w}x$h 输出尺寸=${tw}x$th")
         }
         helper.setTextureSize(tw, th)
+        diag.open(cm, id, chars, facingFront, autoRotate, w, h, tw, th, fr, callbackHandler)
         firstFramePending = true
         helper.startListening(object : VideoSink {
             override fun onFrame(frame: VideoFrame?) {
                 if (frame == null) return
                 try {
                     val rot = if (autoRotate) currentRotTag() else 0
+                    diag.frame(frame, if (rot == 0) frame.rotation else rot)
                     if (rot == 0) {
                         obs.onFrameCaptured(frame)
                     } else {
@@ -304,6 +308,7 @@ class ZoomCameraCapturer(
 
     private fun internalStop() {
         running.set(false)
+        diag.close()
         try { session?.close() } catch (_: Throwable) {}
         session = null
         previewBuilder = null

@@ -107,6 +107,7 @@ object LocalCam {
             val long = (shortSide * 16 / 9).let { it - it % 2 }
             s.w = if (portrait) shortSide else long
             s.h = if (portrait) long else shortSide
+            Logx.add("[诊断] LocalCam 开启: shortSide=$shortSide 屏幕=${dm.widthPixels}x${dm.heightPixels} 判为竖屏=$portrait 采集=${s.w}x${s.h} fps=${s.fps} facing=${s.facing} zoom=$zoomV")
 
             // 页面刚停掉网页摄像头，系统释放摄像头可能慢一点：占用时重试几次
             var zc: ZoomCameraCapturer? = null
@@ -315,6 +316,7 @@ object LocalCam {
         val s = cur ?: return "err:none"
         if (s.sid != sid || s.closed) return "err:sid"
         s.fps = fps.coerceIn(5, 60)
+        Logx.add("[诊断] LocalCam 改帧率 要求=$fps 生效=${s.fps}（只改送出帧率，不重开摄像头）")
         try { s.source?.adaptOutputFormat(s.w, s.h, s.fps) } catch (_: Throwable) {}
         try {
             val sender = s.pc?.senders?.firstOrNull()

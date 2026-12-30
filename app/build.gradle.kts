@@ -11,8 +11,8 @@ android {
         applicationId = "com.phoneshare.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 100
-        versionName = "45_68"
+        versionCode = 102
+        versionName = "45_68_log2"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
