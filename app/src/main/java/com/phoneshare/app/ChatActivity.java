@@ -820,7 +820,8 @@ public class ChatActivity extends Activity {
     private void legacyBack() {
         if (isFinishing()) return;
         if (webView.canGoBack()) webView.goBack();
-        else moveTaskToBack(true);
+        // 通话中最后一次返回：进画中画；进不去（不支持 / 权限被关）再退到后台
+        else if (!(Build.VERSION.SDK_INT >= 26 && inCall && !isInPictureInPictureMode() && enterPip())) moveTaskToBack(true);
     }
 
     /** 供 RemoteLogout 在主线程调用 */
@@ -888,11 +889,11 @@ public class ChatActivity extends Activity {
 
     /** 进入画中画：通话时是竖屏小窗（9:16），全屏播放视频时是横屏（16:9） */
     @TargetApi(26)
-    private void enterPip() {
+    private boolean enterPip() {
         try {
             if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
                 toast("这台手机不支持画中画");
-                return;
+                return false;
             }
             // 通话时先让聊天页把通话层恢复成全屏，小窗里才能看到视频
             runJs("window.__pipPrep&&window.__pipPrep()");
@@ -900,8 +901,9 @@ public class ChatActivity extends Activity {
             PictureInPictureParams params = new PictureInPictureParams.Builder()
                     .setAspectRatio(ratio)
                     .build();
-            enterPictureInPictureMode(params);
+            return enterPictureInPictureMode(params);
         } catch (Exception e) {
+            return false;
         }
     }
 

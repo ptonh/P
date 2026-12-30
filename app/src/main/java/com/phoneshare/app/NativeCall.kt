@@ -1464,6 +1464,20 @@ object NativeCall {
         placeSlot(chat, root, wv, 0, if (layer == "under") big else null, dens)
         placeSlot(chat, root, wv, 1, if (layer == "over") big else null, dens)
         placeSlot(chat, root, wv, 2, small, dens)
+        // 小窗平时在最上面（盖住日志）；只有控制面板 / 弹窗压到它时才退到网页下面。应用内小窗、对方关摄像头时保持最上面
+        orderSmall(root, wv, layer == "under" && bigVisible && lc?.optBoolean("cover", false) == true)
+    }
+
+    private fun orderSmall(root: FrameLayout, wv: View, under: Boolean) {
+        val s = views[2] ?: return
+        if (s.parent !== root) return
+        val isUnder = root.indexOfChild(s) < root.indexOfChild(wv)
+        if (under && !isUnder) {
+            root.removeView(s)
+            root.addView(s, root.indexOfChild(wv))
+        } else if (!under && isUnder) {
+            s.bringToFront()
+        }
     }
 
     private fun releaseSlot(i: Int) {
@@ -1509,7 +1523,7 @@ object NativeCall {
                     nr.setEnableHardwareScaler(true)
                     nr.isClickable = false
                     nr.isFocusable = false
-                    root.addView(nr, root.indexOfChild(wv).let { if (it < 0) 0 else it }, lp)
+                    root.addView(nr, 0, lp)   // 大画面永远在最底层，不能盖住下面的小窗
                     nv = nr
                 } else {
                     val nr = NcTextureRenderer(chat)
