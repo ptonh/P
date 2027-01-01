@@ -319,6 +319,25 @@ class MainActivity : Activity() {
         tipCall.text = "同账号可远程发起语音/视频，会亮屏并开麦克风/摄像头。小米需开『锁屏显示』『后台弹出界面』"
         tipCall.textSize = 11f
         root.addView(tipCall)
+        val btnBattery = Button(this)
+        btnBattery.text = "关闭省电限制"
+        btnBattery.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        btnBattery.setOnClickListener {
+            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) {
+                Toast.makeText(this, "省电限制已经关闭", Toast.LENGTH_SHORT).show()
+            } else {
+                try {
+                    val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    i.data = Uri.parse("package:$packageName")
+                    startActivity(i)
+                } catch (e: Throwable) {
+                    Toast.makeText(this, "系统没有弹出授权框，请到系统设置里改", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        root.addView(btnBattery)
         val btnAppPerm = Button(this)
         btnAppPerm.text = "打开本应用权限设置"
         btnAppPerm.layoutParams = LinearLayout.LayoutParams(

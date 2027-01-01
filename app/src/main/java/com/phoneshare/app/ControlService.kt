@@ -132,6 +132,51 @@ class ControlService : AccessibilityService() {
     fun clickByTextExactSystemUi(vararg labels: String): Boolean =
         callOnMain(false) { clickExactInPkg("com.android.systemui", *labels) }
 
+    /**
+     * 旧系统的录屏授权框（屏幕中间的普通对话框）：系统界面里、内容提到录屏 / 投屏、
+     * 确认按钮文字在白名单内才点。其他系统对话框（如 USB 调试）不点。
+     */
+    fun clickLegacyProjectionDialog(): Boolean = callOnMain(false) {
+        val topics = listOf("截取", "截屏", "录制", "录屏", "投屏", "投射", "captur", "record", "cast")
+        val buttons = listOf("立即开始", "开始", "允许", "确定", "同意", "start now", "start", "allow", "ok")
+        forEachRoot("com.android.systemui") { root ->
+            val hit = findId(root, "android:id/button1") ?: return@forEachRoot false
+            val label = hit.text?.toString()?.trim()?.lowercase() ?: ""
+            val all = allText(root).lowercase()
+            val ok = label in buttons && topics.any { all.contains(it) } && actClick(hit)
+            if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+            ok
+        }
+    }
+
+    /** 带确认按钮的窗口里的文字，没认出授权框时写进日志 */
+    fun confirmDialogSummary(): String = callOnMain("") {
+        val out = StringBuilder()
+        val wins = try { windows } catch (_: Throwable) { null }
+        for (w in wins ?: emptyList()) {
+            val root = try { w.root } catch (_: Throwable) { null } ?: continue
+            val hit = findId(root, "android:id/button1")
+            if (hit != null) {
+                out.append("[").append(root.packageName).append(" 按钮=").append(hit.text)
+                    .append(" 内容=").append(allText(root).take(200)).append("]")
+                if (hit !== root) try { hit.recycle() } catch (_: Throwable) {}
+            }
+            try { root.recycle() } catch (_: Throwable) {}
+        }
+        out.toString()
+    }
+
+    private fun allText(node: AccessibilityNodeInfo): String {
+        val sb = StringBuilder()
+        node.text?.let { sb.append(it).append(' ') }
+        for (i in 0 until node.childCount) {
+            val c = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue
+            sb.append(allText(c))
+            try { c.recycle() } catch (_: Throwable) {}
+        }
+        return sb.toString()
+    }
+
     /** systemui 里 id 后缀匹配（如 screen_share_mode_spinner、button1）。 */
     fun clickByIdSystemUi(idContains: String): Boolean =
         callOnMain(false) { clickIdInPkg("com.android.systemui", idContains) }
@@ -148,7 +193,8 @@ class ControlService : AccessibilityService() {
     fun clickPinDigit(digit: Char): Boolean = callOnMain(false) {
         val s = digit.toString()
         val ok = forEachRoot("com.android.systemui") { root ->
-            val hit = findPinDigit(root, s) ?: return@forEachRoot false
+            val hit = findPinDigit(root, s) ?: findId(root, "com.android.systemui:id/key$s")
+                ?: findPinText(root, s) ?: return@forEachRoot false
             try {
                 // 1) 自身 ACTION_CLICK
                 if (try { hit.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Throwable) { false }) {
@@ -235,20 +281,31 @@ class ControlService : AccessibilityService() {
             prevKey = key
             try { Thread.sleep(300) } catch (_: InterruptedException) {}
         }
+        logPinNodes()
         return false
+    }
+
+    /** 键盘没认出来时，把像数字键的节点写进导出日志（只记单个数字和按键类标识） */
+    private fun logPinNodes() {
+        val keys = listOf("key", "pin", "digit", "num")
+        val hits = TrialLog.snaps.filter { s ->
+            (s.desc.length == 1 && s.desc[0].isDigit()) ||
+                (s.text.length == 1 && s.text[0].isDigit()) ||
+                keys.any { s.id.substringAfter('/').contains(it, ignoreCase = true) }
+        }.take(30)
+        RemoteLog.line(this, "键盘节点 ${hits.size} 个: " + hits.joinToString(" ; ") {
+            "${it.pkg}|${it.id.substringAfter('/')}|${it.text.take(1)}|${it.desc.take(1)}|高${it.bottom - it.top}"
+        })
     }
 
     private fun pinKeySignature(): String? {
         val snaps = TrialLog.snaps
-        val hasPinView = snaps.any {
-            it.pkg == "com.android.systemui" && it.id.contains("keyguard_pin_view")
-        }
-        if (!hasPinView) return null
+        // 不要求 keyguard_pin_view：部分品牌锁屏用别的标识，0–9 找齐就认
         val parts = ArrayList<String>()
         for (d in 0..9) {
             val s = snaps.firstOrNull {
                 it.pkg == "com.android.systemui" &&
-                    (it.desc == d.toString() || it.id.endsWith("key$d") || it.id.contains("key$d")) &&
+                    (it.desc == d.toString() || it.text == d.toString() || it.id.contains("key$d")) &&
                     (it.bottom - it.top) >= 100
             } ?: return null
             parts.add("$d:${s.left},${s.top},${s.right},${s.bottom}")
@@ -474,6 +531,20 @@ class ControlService : AccessibilityService() {
     }
 
     /** contentDescription 精确等于 digit，不要求 isClickable。 */
+    private fun findPinText(node: AccessibilityNodeInfo, digit: String): AccessibilityNodeInfo? {
+        if (node.text?.toString()?.trim() == digit) return node
+        for (i in 0 until node.childCount) {
+            val c = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue
+            val h = findPinText(c, digit)
+            if (h != null) {
+                if (h !== c) try { c.recycle() } catch (_: Throwable) {}
+                return h
+            }
+            try { c.recycle() } catch (_: Throwable) {}
+        }
+        return null
+    }
+
     private fun findPinDigit(node: AccessibilityNodeInfo, digit: String): AccessibilityNodeInfo? {
         val d = node.contentDescription?.toString()?.trim() ?: ""
         if (d == digit) return node

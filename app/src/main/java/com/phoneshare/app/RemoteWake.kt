@@ -119,13 +119,14 @@ object RemoteWake {
                 }
                 sleep(400)
             }
-            report(ctx, 6, "通话服务未启动（缺权限或被拒绝）")
+            report(ctx, 6, "通话没起来：" + ShareService.callRefusal.ifEmpty { "等了 15 秒仍未启动" })
             return
         }
 
         // 5 点录屏框 button1（最多 8 秒）
         val deadline = SystemClock.elapsedRealtime() + 8_000L
         var clicked = false
+        var seenDialog = ""
         while (SystemClock.elapsedRealtime() < deadline) {
             val svc = ControlService.instance
             if (svc != null) {
@@ -154,6 +155,17 @@ object RemoteWake {
                         break
                     }
                 }
+                if (!hasDialog) {
+                    // 旧系统没有上面那个标识
+                    if (svc.clickLegacyProjectionDialog()) {
+                        RemoteLog.line(ctx, "点旧版录屏框=true")
+                        clicked = true
+                        sleep(2_000)
+                        break
+                    }
+                    val sum = svc.confirmDialogSummary()
+                    if (sum.isNotEmpty()) seenDialog = sum
+                }
             }
             sleep(400)
         }
@@ -163,6 +175,7 @@ object RemoteWake {
                 report(ctx, 6, "成功(已在共享)")
                 return
             }
+            if (seenDialog.isNotEmpty()) RemoteLog.line(ctx, "未认出的弹窗 $seenDialog")
             report(ctx, 5, "录屏框未出现或未点到"); return
         }
 

@@ -252,6 +252,8 @@ public class PollService extends Service {
                     }
                 }
                 lastTickAt = now;
+                // 0（立即续连）只用一次：本轮若走了不设间隔的分支，不能沿用它空转
+                if (nextSleepMs == 0L) nextSleepMs = 1000L;
                 // 定时模式：无事件超时则自动关闭
                 if (scheduledMode && !scheduledKeep) {
                     int idleMin = 5;
@@ -286,7 +288,7 @@ public class PollService extends Service {
             } catch (Throwable ignored) {
             }
             try {
-                long sleepMs = nextSleepMs > 0L ? nextSleepMs : POLL_MS;
+                long sleepMs = nextSleepMs >= 0L ? nextSleepMs : POLL_MS;
                 // 非实时路径始终 8 秒
                 boolean live = false;
                 try {
@@ -445,7 +447,13 @@ public class PollService extends Service {
                     try { PollDiag.add("[实时] 服务器不支持 hold，已回退"); } catch (Throwable ignored) {}
                 } else {
                     // 有事件或挂够时间 → 1 秒再请求；连续 3 次空且很快 → 睡 8 秒防空转
-                    if (hasEvent || cost >= 2000L) {
+                    // 服务器确实挂起过（x-hold ≥ 2 秒）→ 不 sleep，立即续连：灭屏时 sleep 期间 CPU 深睡，计时会停住
+                    long heldMs = 0L;
+                    try { heldMs = Long.parseLong(holdH.trim()); } catch (Throwable ignored) {}
+                    if (heldMs >= 2000L) {
+                        emptyFastCount = 0;
+                        nextSleepMs = 0L;
+                    } else if (hasEvent || cost >= 2000L) {
                         emptyFastCount = 0;
                         nextSleepMs = 1000L;
                     } else {
@@ -463,6 +471,7 @@ public class PollService extends Service {
                             + " call=" + yn(callH);
                     try {
                         PollDiag.add("[实时] hold=25 x-hold=" + holdH
+                                + " 查询=" + c.getHeaderField("x-hold-q")
                                 + " 耗时=" + cost + "ms 事件=" + ev
                                 + " 亮屏=" + isInteractive()
                                 + " CPU锁=" + (holdCpuLock != null && holdCpuLock.isHeld())

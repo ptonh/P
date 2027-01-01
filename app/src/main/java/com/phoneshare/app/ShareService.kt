@@ -65,6 +65,8 @@ class ShareService : Service() {
         /** 远程通话通知 id，与屏幕共享 NOTI_ID 分开，避免互相覆盖 */
         private const val CALL_NOTI_ID = 3
         @Volatile
+        var callRefusal = ""
+        @Volatile
         var running = false
 
         /** 独立共享当前房间名（空表示未共享或原生桥模式）。 */
@@ -93,6 +95,8 @@ class ShareService : Service() {
     private var startedByWake = false
     /** 0 = 屏幕共享；1 = 语音；2 = 视频（只影响通知文字） */
     private var callModeNow = 0
+    /** 旧通话还在收尾时收到的新通话请求 */
+    private var pendingCall: Intent? = null
     private var savedAudioMode = -1
     private var savedSpeaker = false
     private var wakeLock: PowerManager.WakeLock? = null
@@ -137,6 +141,7 @@ class ShareService : Service() {
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_STOP) {
+            pendingCall = null
             if (nativeMode) {
                 nativeMode = false
                 running = false
@@ -182,6 +187,13 @@ class ShareService : Service() {
             } catch (e: Throwable) {
                 Logx.add("ShareService: 刷新配对码通知失败 " + e.message)
             }
+            return START_NOT_STICKY
+        }
+
+        // startForegroundService 拉起后必须进前台，录屏授权也要求 mediaProjection 类型的前台服务
+        if (!startFg(nativeMode)) {
+            Logx.add("ShareService: 屏幕共享无法进入前台，放弃启动")
+            if (session == null && !nativeMode) stopSelf()
             return START_NOT_STICKY
         }
 
@@ -260,15 +272,30 @@ class ShareService : Service() {
     /** 远程语音 / 视频：界面可见时由 MainActivity 启动；不需要录屏授权，前台服务类型只用麦克风（视频再加摄像头）。 */
     private fun startCall(intent: Intent): Int {
         val video = intent.getBooleanExtra("video", false)
+        callRefusal = ""
+        // 正在屏幕共享时不打断它，也不能改动它的前台服务类型
+        if (nativeMode || (session != null && callModeNow == 0)) {
+            startFg(nativeMode)
+            callRefusal = "正在屏幕共享，先停止共享再发起通话"
+            Logx.add(callRefusal)
+            return START_NOT_STICKY
+        }
         callModeNow = if (video) 2 else 1
         if (!startFgCall(video)) {
             Logx.add("ShareService: 通话无法进入前台，放弃启动")
             callModeNow = 0
+            callRefusal = "通话无法进入前台（缺麦克风 / 摄像头权限或被系统拒绝）"
             stopSelf()
             return START_NOT_STICKY
         }
-        if (session != null || nativeMode) {
-            Logx.add("已经在共享或通话中")
+        val old = session
+        if (old != null) {
+            // 同一房间的重复请求忽略；新房间则先关旧通话，关干净后再开
+            if (!currentRoom.equals(intent.getStringExtra("room") ?: "", ignoreCase = true)) {
+                pendingCall = intent
+                Logx.add("旧通话未结束，先关闭再接新的")
+                old.stop("新的通话顶替")
+            }
             return START_NOT_STICKY
         }
         acquireWake()
@@ -304,8 +331,14 @@ class ShareService : Service() {
                 setCallAudio(false)
                 try { wakeLock?.release() } catch (_: Throwable) {}
                 wakeLock = null
-                stopForegroundCompat()
-                stopSelf()
+                val next = pendingCall
+                pendingCall = null
+                if (next != null) {
+                    startCall(next)
+                } else {
+                    stopForegroundCompat()
+                    stopSelf()
+                }
             }
         }
         session = s
@@ -421,6 +454,7 @@ class ShareService : Service() {
     }
 
     override fun onDestroy() {
+        pendingCall = null
         setCallAudio(false)
         callModeNow = 0
         ControlHandler.removeStateListener(stateListener)
